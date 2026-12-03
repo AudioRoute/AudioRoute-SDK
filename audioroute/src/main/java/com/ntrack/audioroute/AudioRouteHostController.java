@@ -107,6 +107,10 @@ public class AudioRouteHostController {
             if(showForegroundServiceNotification) AudioModuleForegroundService.stopService(activity);
         }
     }
+    public boolean isHostingModules()
+    {
+        return !audiorouteHostInstances.isEmpty();
+    }
     public static class ModuleRuntimeInfo
     {
         public int moduleindex;
@@ -239,7 +243,8 @@ public class AudioRouteHostController {
                         launchIntent.putExtras(bundle);
                     }*/
 
-                    launchIntent.putExtra(AudiorouteActivityController.IntentEngineData, new Messenger(new Handler() {
+                    // On the main looper: the host may instantiate a module from a thread that has no looper (e.g. while loading a project)
+                    launchIntent.putExtra(AudiorouteActivityController.IntentEngineData, new Messenger(new Handler(Looper.getMainLooper()) {
 
                         @Override
                         public void handleMessage(Message msg) {
