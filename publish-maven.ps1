@@ -41,5 +41,5 @@ foreach ($line in Get-Content $Properties) {
 
 # Gradle/javac write warnings to stderr: don't let PowerShell 5.1 treat them as fatal
 $ErrorActionPreference = 'Continue'
-& (Join-Path $PSScriptRoot 'gradlew.bat') clean $Task
+& (Join-Path $PSScriptRoot 'gradlew.bat') -p $PSScriptRoot clean $Task
 exit $LASTEXITCODE
