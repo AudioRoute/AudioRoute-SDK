@@ -184,7 +184,9 @@ public class AudioRouteHostController {
             isExistingApp=false;
         }
 
-        if (null != AudioModuleForegroundService.instance&&showForegroundServiceNotification) {
+        if (!showForegroundServiceNotification) {
+            launchApp(!isExistingApp, instanceIdWhenResuscitating); // The host keeps itself alive with its own service
+        } else if (null != AudioModuleForegroundService.instance) {
             AudioModuleForegroundService.instance.addListener(new AudioModuleForegroundService.OnServiceStartedListener() {
                 @Override
                 public void serviceStarted() {
