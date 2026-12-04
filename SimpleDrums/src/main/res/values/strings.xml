@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <string name="app_name">Simple Drums Sample</string>
+    <string name="instance">Instance: %1$d</string>
+    <string name="switch_kit">Switch kit</string>
+    <string name="use_host_keyboard">Use the pads on the host to play</string>
+
+</resources>

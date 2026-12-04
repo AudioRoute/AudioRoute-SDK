@@ -113,6 +113,9 @@ public:
     }
 };
 #define NumVoices 10
+// The notes the synth plays, 4 octaves around middle C (60): the host is told with audioroute_set_note_info
+const int FirstPopulatedNote = 36;
+const int LastPopulatedNote = 83;
 struct simplesynth_instance{
     int waveform;  // RC lowpass filter coefficient, between 0 and RANGE.
     voice voices[NumVoices];
@@ -156,6 +159,7 @@ public:
             {
                 if(events[currentEvent].deltaFrames>=i) {
                     if (EventTypeNoteOn==events[currentEvent].eventType) {
+                        if(events[currentEvent].index<FirstPopulatedNote||events[currentEvent].index>LastPopulatedNote) continue;
                         lastVoice++;
                         lastVoice=lastVoice%NumVoices;
                         voices[lastVoice].turn_on(events[currentEvent].index, sample_rate, waveform, linToGain(events[currentEvent].value));

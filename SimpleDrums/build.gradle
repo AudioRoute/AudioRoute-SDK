@@ -1,0 +1,44 @@
+apply plugin: 'com.android.application'
+
+android {
+    compileSdkVersion 36
+
+    defaultConfig {
+        applicationId "com.ntrack.audioroute.simpledrums"
+        minSdkVersion 21
+        targetSdkVersion 36
+    }
+    signingConfigs {
+        config {
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+            storeFile file('../../private/codesigning/ntrack_debug_key.keystore')
+            storePassword 'android'
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig signingConfigs.config
+        }
+        debug {
+            jniDebuggable = true
+        }
+    }
+    lint {
+        abortOnError false
+    }
+
+    externalNativeBuild {
+        cmake {
+            path "CMakeLists.txt"
+        }
+    }
+    ndkVersion = '29.0.14206865'
+    namespace 'com.ntrack.audioroute.simpledrums'
+}
+
+dependencies {
+    // Switch which of the two lines below are commented to change from using the Maven version of the Audioroute lib to the one built from sources
+    implementation project(':audioroute')
+    //implementation 'com.ntrack.audioroute:audioroute:1.1.3'
+}

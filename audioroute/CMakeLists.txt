@@ -28,6 +28,7 @@ add_library( # Sets the name of the library.
         src/main/jni/opensl_stream/opensl_stream.c
         )
 
+include_directories(include) # Public API: audio_module.h
 include_directories(src/main/jni)
 
 add_library( # Sets the name of the library.

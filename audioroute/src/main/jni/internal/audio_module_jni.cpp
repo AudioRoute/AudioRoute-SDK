@@ -201,3 +201,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_ntrack_audioroute_AudioModule_audioro
     if(NULL==amr) return;
     audioroute_configure(amr, (audio_module_process_t)process_func, (initialize_processing_t)init_func, (void*)data);
 }
+
+extern "C" JNIEXPORT jint JNICALL Java_com_ntrack_audioroute_AudioModule_audiorouteModuleSetNoteInfo(JNIEnv *env, jobject obj, jlong p, jint instanceIndex, jlong noteInfo)
+{
+    return audioroute_set_note_info((void *)p, instanceIndex, (const AudiorouteNoteInfo *)noteInfo);
+}

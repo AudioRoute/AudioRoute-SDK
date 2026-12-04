@@ -55,7 +55,7 @@ android {
     }
     prefab {
         audiomodule {
-            // Public API only (a copy of src/main/jni/audio_module.h, keep them in sync)
+            // Public API only: audio_module.h
             headers "include"
         }
     }

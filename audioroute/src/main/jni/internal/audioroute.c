@@ -69,7 +69,7 @@ static int add_module(audioroute *pb, int input_channels, int output_channels) {
     perform_cleanup(pb);
   }
   if ((pb->next_buffer + (input_channels + output_channels) *
-        pb->buffer_frames) * sizeof(float) > smi_get_size()) {
+        pb->buffer_frames) * sizeof(float) > smi_get_size() - AUDIOROUTE_NOTE_INFO_SIZE) { // The note info is at the end
     return -9;  // AudiorouteException.OUT_OF_BUFFER_SPACE
   }
   int i;

@@ -22,7 +22,7 @@ target_compile_options(oboe PRIVATE -Wno-deprecated-ofast)
 include_directories (${OBOE_DIR}/include)
 
 include_directories(src/main/jni)
-include_directories(../audioroute/src/main/jni)
+include_directories(../audioroute/include)
 
 add_library( # Sets the name of the library.
              simplesynth

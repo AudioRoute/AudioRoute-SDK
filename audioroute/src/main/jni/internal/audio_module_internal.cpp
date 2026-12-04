@@ -222,6 +222,7 @@ extern "C" int audioroute_process(void *engine, int index, float *bufferL, int s
     module->numEvents=eventsNum;
     module->timeInfo=*timeInfo;
     module->host_cpu_plus_one=sched_getcpu()+1;
+    module->process_result=0;
 
     SB_LOCK_SANITY_CHECK(audioroute_get_lock(shm_ptr, module->ready), "process events copied");
 
@@ -257,7 +258,7 @@ extern "C" int audioroute_process(void *engine, int index, float *bufferL, int s
         module->isAlive=0;
         module->host_gave_up=1;
         sb_wake(audioroute_get_barrier(shm_ptr, module->wake));
-      return ret;
+      return ret<0 ? ret : -1;
     }
       if(nChannels==1) {
           for (int i = 0; i < framesPerBuffer; ++i) {
@@ -276,7 +277,7 @@ extern "C" int audioroute_process(void *engine, int index, float *bufferL, int s
       return 1;
   }*/
   SB_LOCK_SANITY_CHECK(audioroute_get_lock(shm_ptr, module->ready), "process end");
-  return 0;
+  return module->process_result>0 ? module->process_result : 0;
 }
 
 extern "C" int audioroute_process_interleaved(void *engine_ptr, int index, float *buffer_interleaved, int framesPerBuffer, int nChannels, int sampleRate, MusicEvent *events, int eventsNum,  int instance_index, struct AudiorouteTimeInfo *timeInfo)
@@ -318,6 +319,18 @@ static void follow_host_core(int hostCpu) {
     CPU_ZERO(&core);
     CPU_SET(hostCpu, &core);
     sched_setaffinity(0, sizeof(cpu_set_t), &core); // Fails when the core is not among the ones the app may use: the thread stays where it is
+}
+
+// Module side. One bit per note info slot, set when the instance publishes another note info and cleared when the host
+// is told, with the result of the next buffer the instance processes
+static uint32_t note_info_changed_slots = 0;
+
+static int take_process_result(int instance_index) {
+  if (instance_index < 0) return 0;
+  const uint32_t slot_bit = 1u << (instance_index % AudiorouteNoteInfoSlots);
+  if (!(__atomic_load_n(&note_info_changed_slots, __ATOMIC_RELAXED) & slot_bit)) return 0;
+  __atomic_fetch_and(&note_info_changed_slots, ~slot_bit, __ATOMIC_SEQ_CST);
+  return AudiorouteProcessNoteInfoChanged;
 }
 
 static void *run_module(void *arg) {
@@ -411,6 +424,7 @@ static void *run_module(void *arg) {
                              module->output_channels,
                              audioroute_get_audio_buffer(amr->shm_ptr, module->output_buffer),
                              module->musicEvents, module->numEvents, module->instance_index, &module->timeInfo);
+                module->process_result = take_process_result(module->instance_index);
                 _ASSERT(amr->context);
                 break;
         }
@@ -531,6 +545,67 @@ void audioroute_release(audio_module_runner *amr) {
 
   smi_unmap(amr->shm_ptr);
   free(amr);*/
+}
+
+static audioroute_note_info_slot *get_note_info_slot(void *shm_ptr, int instance_index) {
+  if (NULL == shm_ptr || instance_index < 0) return NULL;
+  audioroute_note_info_slot *slots = (audioroute_note_info_slot *) ((char *) shm_ptr + smi_get_size() - AUDIOROUTE_NOTE_INFO_SIZE);
+  return slots + instance_index % AudiorouteNoteInfoSlots;
+}
+
+extern "C" int audioroute_set_note_info(void *handle, int instance_index, const AudiorouteNoteInfo *info) {
+  audio_module_runner *amr = (audio_module_runner *) handle;
+  audioroute_note_info_slot *slot = get_note_info_slot(amr ? amr->shm_ptr : NULL, instance_index);
+  if (NULL == slot || NULL == info) return -1;
+  static AudiorouteNoteInfo published; // Static: too big for the stack of some threads. Protected by the mutex
+  static pthread_mutex_t writers_mutex = PTHREAD_MUTEX_INITIALIZER; // Among the module's own threads: the host never waits
+  pthread_mutex_lock(&writers_mutex);
+  published = *info;
+  for (int i = 0; i < AudiorouteNumNotes; ++i)
+    published.noteNames[i][AudiorouteMaxNoteNameLength - 1] = 0; // The host can trust the names to be terminated
+  const uint32_t version = __atomic_load_n(&slot->version, __ATOMIC_SEQ_CST);
+  // Publishing again what the host already has is not a change: modules can publish whenever it's convenient
+  const bool isUnchanged = version != 0 && !(version & 1) && slot->instance_index_plus_one == instance_index + 1 &&
+      0 == memcmp(&slot->info, &published, sizeof(AudiorouteNoteInfo));
+  if (!isUnchanged) {
+    const uint32_t writing = version | 1; // Not incremented: a module that died while writing left it odd
+    __atomic_store_n(&slot->version, writing, __ATOMIC_SEQ_CST);
+    slot->instance_index_plus_one = instance_index + 1;
+    slot->info = published;
+    __atomic_store_n(&slot->version, writing + 1 ? writing + 1 : 2, __ATOMIC_SEQ_CST); // 0 means never written
+    __atomic_fetch_or(&note_info_changed_slots, 1u << (instance_index % AudiorouteNoteInfoSlots), __ATOMIC_SEQ_CST);
+  }
+  pthread_mutex_unlock(&writers_mutex);
+  return 0;
+}
+
+extern "C" uint32_t audioroute_get_note_info_version(void *engine_ptr, int instance_index) {
+  audioroute_note_info_slot *slot = get_note_info_slot(getShmFromEngine(engine_ptr), instance_index);
+  if (NULL == slot) return 0;
+  const uint32_t version = __atomic_load_n(&slot->version, __ATOMIC_SEQ_CST);
+  if (slot->instance_index_plus_one != instance_index + 1) return 0;
+  return version & ~1u; // While it's being written the info is still the previous one
+}
+
+extern "C" uint32_t audioroute_get_note_info(void *engine_ptr, int instance_index, AudiorouteNoteInfo *info) {
+  audioroute_note_info_slot *slot = get_note_info_slot(getShmFromEngine(engine_ptr), instance_index);
+  const int MaxAttempts = 200; // A module that dies while writing leaves the slot unreadable until it writes again
+  for (int attempt = 0; slot && attempt < MaxAttempts; ++attempt) {
+    const uint32_t version = __atomic_load_n(&slot->version, __ATOMIC_SEQ_CST);
+    if (version & 1) {
+      usleep(100);
+      continue;
+    }
+    const bool isOfInstance = slot->instance_index_plus_one == instance_index + 1;
+    *info = slot->info;
+    if (version != __atomic_load_n(&slot->version, __ATOMIC_SEQ_CST)) continue;
+    if (0 == version || !isOfInstance) break;
+    for (int i = 0; i < AudiorouteNumNotes; ++i)
+      info->noteNames[i][AudiorouteMaxNoteNameLength - 1] = 0;
+    return version;
+  }
+  memset(info, 0, sizeof(AudiorouteNoteInfo));
+  return 0;
 }
 
 int audioroute_has_timed_out(audio_module_runner *amr) {

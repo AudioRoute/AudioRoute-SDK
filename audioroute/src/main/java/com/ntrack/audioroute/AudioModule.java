@@ -256,6 +256,18 @@ public abstract class AudioModule {
   }
 
   /**
+   * Called by the native audioroute_set_note_info_java(), see audio_module.h. noteInfo is a pointer to the native
+   * AudiorouteNoteInfo.
+   *
+   * @return 0 on success, a negative value if the module is not configured
+   */
+  public int audiorouteSetNoteInfo(int instanceIndex, long noteInfo)
+  {
+    if(0==handle) return -1;
+    return audiorouteModuleSetNoteInfo(handle, instanceIndex, noteInfo);
+  }
+
+  /**
    * Releases any resources held by the audio module, such as memory allocated
    * for the processing context.
    */
@@ -285,5 +297,6 @@ public abstract class AudioModule {
   private native int getFramesPerBuffer(long handle, int moduleIndex);
   private native int getSampleRate(long handle, int moduleIndex);
   private native int audiorouteModuleConfigure(long handle, long process_func, long init_func, long data);
+  private native int audiorouteModuleSetNoteInfo(long handle, int instanceIndex, long noteInfo);
 
 }

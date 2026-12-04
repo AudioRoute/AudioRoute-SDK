@@ -470,7 +470,7 @@ oboe::DataCallbackResult LiveEffectEngine::onAudioReady(
 
             FillMidiEvents();
             inputModule->statusError=audioroute_process_interleaved(inputModule->engineRef, inputModule->moduleIndex, mBufferInterleaved, numFrames, kNumCh, kSampleRate,
-                                           &events[0], numEvents, inputModule->instanceIndex, &timeInfo);
+                                           &events[0], numEvents, inputModule->instanceIndex, &timeInfo)<0; // Positive values are AudiorouteProcessResult flags
 
 
         } else if (micEnabled) {
@@ -485,16 +485,16 @@ oboe::DataCallbackResult LiveEffectEngine::onAudioReady(
         //EFFECT
         if(effectModule->connected && !effectModule->statusError) {
 
-            effectModule->statusError = audioroute_process_interleaved(effectModule->engineRef,
+            effectModule->statusError=audioroute_process_interleaved(effectModule->engineRef,
                                                         effectModule->moduleIndex, mBufferInterleaved, numFrames, kNumCh,
                                                         kSampleRate, nullptr, 0,
-                                                        effectModule->instanceIndex, &timeInfo);
+                                                        effectModule->instanceIndex, &timeInfo)<0; // Positive values are AudiorouteProcessResult flags
         }
 
         //OUTPUT
         if(outputModule->connected && !outputModule->statusError) {
             outputModule->statusError=audioroute_process_interleaved(outputModule->engineRef, outputModule->moduleIndex, mBufferInterleaved, numFrames, kNumCh, kSampleRate,
-                                                                     nullptr, 0, outputModule->instanceIndex, &timeInfo);
+                                                                     nullptr, 0, outputModule->instanceIndex, &timeInfo)<0; // Positive values are AudiorouteProcessResult flags
         }
 
         oboe::convertFloatToPcm16(mBufferInterleaved, static_cast<int16_t *>(audioData), 2*numFrames);

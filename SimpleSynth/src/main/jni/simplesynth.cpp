@@ -61,8 +61,14 @@ Java_com_ntrack_audioroute_simplesynth_SimpleSynthModule_configureNativeInstance
 
     simplesynth_data *data = (simplesynth_data *)ptr;
     data->instance[newInstance].initialize();
-}
 
+    // Tell the host which notes play: it can show the others as not available
+    static AudiorouteNoteInfo noteInfo;
+    noteInfo.flags=AudiorouteNoteInfoHasSupportedNotes;
+    for(int note=FirstPopulatedNote; note<=LastPopulatedNote; ++note)
+        noteInfo.supportedNotes[note]=1;
+    audioroute_set_note_info_java(env, obj, newInstance, &noteInfo);
+}
 
 
 SIMPLESINTH_NATIVE void JNICALL

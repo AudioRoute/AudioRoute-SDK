@@ -173,6 +173,35 @@ typedef void (*initialize_processing_t)(void *context, int sample_rate, int fram
  * of type long, and so in C it must be cast from jlong to void*.
  */
 struct audioroute_engine;
+
+/*
+ * Note info: what an instrument tells the host about its notes. All of it is optional, a module that
+ * never reports anything is treated as a melodic instrument that plays all the notes.
+ */
+#define AudiorouteNumNotes 128
+#define AudiorouteMaxNoteNameLength 24 // In bytes, UTF-8, including the terminating null
+
+enum AudiorouteNoteInfoFlags {
+    AudiorouteNoteInfoHasSupportedNotes=1, // supportedNotes is valid. When not set all the notes are assumed to produce sound
+    AudiorouteNoteInfoHasNoteNames=2, // noteNames is valid. An empty string means that the note has no name
+    AudiorouteNoteInfoIsDrums=4 // The instrument is a drum kit: hosts may show pads instead of a keyboard. When not set it's melodic
+};
+
+typedef struct {
+    uint32_t flags; // Bitwise combination of AudiorouteNoteInfoFlags
+    uint8_t supportedNotes[AudiorouteNumNotes]; // Non zero for the notes that are populated, i.e. that produce sound
+    char noteNames[AudiorouteNumNotes][AudiorouteMaxNoteNameLength]; // Typically the names of the drums
+} AudiorouteNoteInfo;
+
+/*
+ * Publishes to the host the note info of an instance of the module. Call it when the instance is created and
+ * again whenever the info changes (e.g. the user loads a different drum kit): the host notices the change and
+ * updates its keyboard, piano roll etc.
+ * The handle parameter is the one that the AudioModule class passes to the protected configure method.
+ * Must not be called from the audio processing callback. Returns 0 on success.
+ */
+int audioroute_set_note_info(void *handle, int instance_index, const AudiorouteNoteInfo *info);
+
 void audioroute_configure_engine(void *handle, audio_module_process_t process, initialize_processing_t initialize_processing, void *context, struct audioroute_engine **p);
 void audioroute_configure(void *handle, audio_module_process_t process, initialize_processing_t initialize_processing, void *context);
 
@@ -188,6 +217,16 @@ __inline void audioroute_configure_java(JNIEnv *env, jobject obj, audio_module_p
 {
     jmethodID audiorouteConfigure = env->GetMethodID(env->GetObjectClass(obj), "audiorouteConfigure", "(JJJ)V");
     env->CallVoidMethod(obj, audiorouteConfigure, (jlong)process, (jlong)initialize_processing, (jlong)context);
+}
+
+/*
+ * audioroute_set_note_info_java can be called in place of audioroute_set_note_info, again to avoid linking the audioroute native lib.
+ * obj is the app's AudioModule object, which must have been configured already
+ */
+__inline int audioroute_set_note_info_java(JNIEnv *env, jobject obj, int instance_index, const AudiorouteNoteInfo *info)
+{
+    jmethodID audiorouteSetNoteInfo = env->GetMethodID(env->GetObjectClass(obj), "audiorouteSetNoteInfo", "(IJ)I");
+    return env->CallIntMethod(obj, audiorouteSetNoteInfo, (jint)instance_index, (jlong)info);
 }
 
 #endif

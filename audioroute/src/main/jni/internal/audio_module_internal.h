@@ -119,7 +119,31 @@ typedef struct {
     // The core the host's audio thread was running on when it asked for this buffer, plus one: the module's
     // processing thread follows it (follow_host_core()). 0 when unknown, as with the hosts that don't set it
     int host_cpu_plus_one;
+
+    // AudiorouteProcessResult flags the module sets for the buffer it just processed. Always 0 with the modules that don't set it
+    int process_result;
 } audio_module;
+
+// The note info of the instances lives at the end of the shared memory, far from the audio buffers that grow from its
+// start. The memory starts zeroed, so a host reads version 0 (nothing reported) for the modules that don't know about it
+#define AudiorouteNoteInfoSlots 32
+
+typedef struct {
+    // Changes every time the info is written, odd while it is being written, 0 if it never was
+    volatile uint32_t version;
+    int32_t instance_index_plus_one; // The instance the slot holds: the slots are shared when there are more instances than slots
+    AudiorouteNoteInfo info;
+} audioroute_note_info_slot;
+
+#define AUDIOROUTE_NOTE_INFO_SIZE (AudiorouteNoteInfoSlots * sizeof(audioroute_note_info_slot))
+
+// Host side. The version of the note info the instance last published, 0 if it didn't publish any: when it changes the
+// info is to be read again (audioroute_process says when: AudiorouteProcessNoteInfoChanged). Doesn't wait nor allocate
+uint32_t audioroute_get_note_info_version(void *engine_ptr, int instance_index);
+
+// Host side. Copies the note info of the instance and returns its version. Returns 0, and an info with no flags,
+// if the instance didn't publish any
+uint32_t audioroute_get_note_info(void *engine_ptr, int instance_index, AudiorouteNoteInfo *info);
 
 typedef struct {
     int shm_fd;
@@ -158,7 +182,12 @@ void audioroute_release(audio_module_runner *p);
 
 int audioroute_has_timed_out(audio_module_runner *p);
 
-// Return 0 if successfull
+// What the module tells the host when it has processed a buffer, so that the host doesn't have to poll for it
+enum AudiorouteProcessResult {
+    AudiorouteProcessNoteInfoChanged=1 // The instance published another note info: read it with audioroute_get_note_info
+};
+
+// Returns a negative value on error, otherwise a bitwise combination of AudiorouteProcessResult (0 most of the times)
 int audioroute_process(void *engine_ptr, int index, float *bufferL, int strideL, float *bufferR, int strideR, int framesPerBuffer, int nChannels, int sampleRate, MusicEvent *events, int eventsNum,  int instanceId, struct AudiorouteTimeInfo *timeInfo);
 
 int audioroute_process_interleaved(void *engine_ptr, int index, float *buffer_interleaved, int framesPerBuffer, int nChannels, int sampleRate, MusicEvent *events, int eventsNum,  int instanceId, struct AudiorouteTimeInfo *timeInfo);

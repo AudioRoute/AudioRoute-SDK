@@ -49,6 +49,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
+import java.net.MalformedURLException;
+import java.net.URL;
 import java.nio.BufferUnderflowException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -323,6 +325,8 @@ public class AudioRouteHostController {
         public int effect;
         public int generator;
         public int sink;
+        public int status; // 1: published on the AudioRoute portal
+        public String iconUrl; // absolute url of the app icon on the portal
     }
     private List <PackageInfo> getInstalledPackages(Context context) {
         return context.getPackageManager().getInstalledPackages(0);
@@ -439,30 +443,52 @@ public class AudioRouteHostController {
                 }
 
                 new UrlTask().setListener(new UrlTask.UrlTaskListener() {
+                    // Offline: use the last list downloaded, however old it is
+                    void scanCachedJson() {
+                        String cached = getCachedScanJson(context);
+                        if (null != cached) scanJson(cached, context, listener);
+                    }
                     @Override
                     public void onResponse(String response) {
                         if (null == response) {
                             Log.d(TAG, "Got a null response");
+                            scanCachedJson();
                             return;
                         }
                         if (scanJson(response, context, listener)) {
                             saveJson(context, response);
-                        }
+                        } else scanCachedJson();
                     }
 
                     @Override
                     public void onError(UrlTask.UrlError resultCode) {
-
+                        scanCachedJson();
                     }
                 }).setParams(getScanParams(context)).execute(getScanUrl(context));
             }
         }).start();
         return true;
     }
+    // Published modules not installed, or installed in a version too old to support AudioRoute, as of the last scan
+    private volatile List<ModuleInfo> notInstalledModules=new ArrayList<>();
+    public List<ModuleInfo> getNotInstalledModules()
+    {
+        return notInstalledModules;
+    }
+    String getAbsoluteIconUrl(Context context, String icon)
+    {
+        if(icon.isEmpty()) return icon;
+        try {
+            return new URL(new URL(getScanUrl(context)), icon).toString();
+        } catch (MalformedURLException e) {
+            return "";
+        }
+    }
     boolean scanJson(String response, final Context context, final ScanModulesListener listener)
     {
         List<PackageInfo> installedApps=getInstalledPackages(context);
         HashMap<String, ModuleInfo> modules=new HashMap<>();
+        HashMap<String, ModuleInfo> published=new HashMap<>();
         try {
             JSONObject json = new JSONObject(response);
             JSONArray apps=json.getJSONArray("apps");
@@ -481,9 +507,13 @@ public class AudioRouteHostController {
                 m.minVersion=mj.getInt("app_version");
                 m.supportsMultiInstance=mj.optInt("supports_multiple_instances")!=0;
                 m.sink=mj.optInt("sink");
+                m.status=mj.optInt("status");
+                m.iconUrl=getAbsoluteIconUrl(context, mj.optString("icon"));
 
                 if(m.packagename.equals(context.getPackageName()))
                     continue;
+                if(1==m.status&&!m.packagename.isEmpty())
+                    published.put(m.packagename, m);
 
                 for(int f=0; f<installedApps.size(); ++f)
                 {
@@ -508,6 +538,10 @@ public class AudioRouteHostController {
             Log.d(TAG, "Error parsing json: " +response);
             return false;
         }
+        List<ModuleInfo> notInstalled=new ArrayList<>();
+        for(ModuleInfo m : published.values())
+            if(!modules.containsKey(m.packagename)) notInstalled.add(m);
+        notInstalledModules=notInstalled;
         final HashMap<String, ModuleInfo> modulesResult=modules;
         new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override
