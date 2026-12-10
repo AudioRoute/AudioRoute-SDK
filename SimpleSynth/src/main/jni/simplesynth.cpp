@@ -58,7 +58,7 @@ const int32_t StateVersion = 1;
 
 static int get_state_func(void *context, int instance_index, void *buffer, int maxSize)
 {
-    if(maxSize<(int)sizeof(simplesynth_state)) return 0;
+    if(maxSize<(int)sizeof(simplesynth_state)) return sizeof(simplesynth_state); // Called again with a buffer that fits it
     simplesynth_state state = { StateVersion, ((simplesynth_data *) context)->Instance(instance_index).waveform };
     memcpy(buffer, &state, sizeof(state));
     return sizeof(state);

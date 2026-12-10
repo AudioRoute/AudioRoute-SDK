@@ -193,41 +193,62 @@ static bool has_state(void *engine, audio_module *module)
     return NULL!=module && audioroute_get_module_protocol(engine)>=12 && module->state_buffer>0;
 }
 
-extern "C" int audioroute_get_state(void *engine, int index, int instance_index, void *buffer, int maxSize)
+// Host side. Asks the thread of the slot to get or set the piece of the state that is at offset
+static int call_module_state(void *shm_ptr, audio_module *module, int callbackType, int instance_index, int offset)
 {
+    module->callbackType=callbackType;
+    module->instance_index=instance_index;
+    module->state_offset=offset;
+    if(0==call_module(shm_ptr, module, STATE_TIMEOUT_SEC)) return 0;
+    LOGD("Audioroute state timed out, type %d offset %d", callbackType, offset);
+    give_up_module(shm_ptr, module);
+    return AudiorouteStateNoAnswer;
+}
+
+// The module makes its state when it's asked for the first piece, and tells how big it is
+extern "C" int audioroute_get_state(void *engine, int index, int instance_index, audioroute_allocate_state_t allocate, void *allocate_context)
+{
+    static const int InvalidState=-2;
     void *shm_ptr=getShmFromEngine(engine);
     audio_module *module = get_engine_module(engine, index);
     if(!has_state(engine, module)) return 0;
-    module->callbackType=CALLBACK_TYPE_GET_STATE;
-    module->instance_index=instance_index;
-    module->state_size=0;
-    if(0!=call_module(shm_ptr, module, STATE_TIMEOUT_SEC)) {
-        LOGD("Audioroute get state timed out");
-        give_up_module(shm_ptr, module);
-        return -1;
+    char *state=NULL;
+    int total=0;
+    for(int offset=0; 0==offset || offset<total; ) {
+        module->state_size=0;
+        if(0==offset) module->state_total=0;
+        if(0!=call_module_state(shm_ptr, module, CALLBACK_TYPE_GET_STATE, instance_index, offset)) return AudiorouteStateNoAnswer;
+        if(0==offset) {
+            total=module->state_total;
+            if(total<=0) return 0;
+            if(total>AudiorouteMaxStateSize) return InvalidState;
+            state=(char *)allocate(allocate_context, total);
+            if(NULL==state) return InvalidState;
+        }
+        const int pieceSize=module->state_size;
+        if(pieceSize<=0 || pieceSize>AudiorouteStatePieceSize || pieceSize>total-offset) {
+            LOGW("Audioroute state piece of %d bytes at %d of %d", pieceSize, offset, total);
+            return InvalidState;
+        }
+        memcpy(state+offset, (char *)shm_ptr+module->state_buffer, pieceSize);
+        offset+=pieceSize;
     }
-    int size=module->state_size;
-    if(size>AudiorouteMaxStateSize) size=AudiorouteMaxStateSize;
-    if(size>maxSize) size=maxSize;
-    if(size<=0) return 0;
-    memcpy(buffer, (char *)shm_ptr+module->state_buffer, size);
-    return size;
+    return total;
 }
 
+// The module takes the state when it has got the last piece
 extern "C" int audioroute_set_state(void *engine, int index, int instance_index, const void *data, int size)
 {
     void *shm_ptr=getShmFromEngine(engine);
     audio_module *module = get_engine_module(engine, index);
     if(!has_state(engine, module) || size<=0 || NULL==data) return 0;
     if(size>AudiorouteMaxStateSize) return -2;
-    memcpy((char *)shm_ptr+module->state_buffer, data, size);
-    module->callbackType=CALLBACK_TYPE_SET_STATE;
-    module->instance_index=instance_index;
-    module->state_size=size;
-    if(0!=call_module(shm_ptr, module, STATE_TIMEOUT_SEC)) {
-        LOGD("Audioroute set state timed out");
-        give_up_module(shm_ptr, module);
-        return -1;
+    for(int offset=0; offset<size; offset+=AudiorouteStatePieceSize) {
+        const int pieceSize=size-offset<AudiorouteStatePieceSize ? size-offset : AudiorouteStatePieceSize;
+        memcpy((char *)shm_ptr+module->state_buffer, (const char *)data+offset, pieceSize);
+        module->state_size=pieceSize;
+        module->state_total=size;
+        if(0!=call_module_state(shm_ptr, module, CALLBACK_TYPE_SET_STATE, instance_index, offset)) return AudiorouteStateNoAnswer;
     }
     return 0;
 }
@@ -377,6 +398,87 @@ static int take_process_result(int instance_index) {
   return AudiorouteProcessNoteInfoChanged;
 }
 
+// Module side. The states that fit in the state area of the slot are read and written right there. The bigger ones
+// go through it in pieces, and are kept whole in a buffer of the instance meanwhile
+static void free_state(audio_instance_runner *instance) {
+  free(instance->state_data);
+  instance->state_data = NULL;
+  instance->state_total = 0;
+  instance->state_received = 0;
+}
+
+static bool allocate_state(audio_instance_runner *instance, int total) {
+  free_state(instance);
+  if (total <= 0 || total > AudiorouteMaxStateSize) return false;
+  instance->state_data = (char *) malloc(total);
+  if (NULL == instance->state_data) return false;
+  instance->state_total = total;
+  return true;
+}
+
+// The host asks for the piece of the state at module->state_offset. The module makes its state when asked for the first
+static void get_state_piece(audio_instance_runner *instance, audio_module *module) {
+  audio_module_runner *amr = instance->connection;
+  char *area = (char *) amr->shm_ptr + module->state_buffer;
+  const int offset = module->state_offset;
+  module->state_size = 0;
+  if (0 == offset) {
+    module->state_total = 0;
+    free_state(instance);
+    if (!amr->get_state) return;
+    const int size = amr->get_state(amr->context, module->instance_index, area, AudiorouteStatePieceSize);
+    if (size <= AudiorouteStatePieceSize) {
+      module->state_total = module->state_size = size < 0 ? 0 : size;
+      return;
+    }
+    if (!allocate_state(instance, size)) {
+      LOGW("Audioroute can't save a state of %d bytes", size);
+      return;
+    }
+    // The state may have changed since it told its size
+    const int sizeWritten = amr->get_state(amr->context, module->instance_index, instance->state_data, size);
+    if (sizeWritten <= 0 || sizeWritten > size) {
+      LOGW("Audioroute state went from %d to %d bytes while it was saved", size, sizeWritten);
+      free_state(instance);
+      return;
+    }
+    instance->state_total = sizeWritten;
+  }
+  if (NULL == instance->state_data || offset < 0 || offset >= instance->state_total) return;
+  const int remaining = instance->state_total - offset;
+  const int pieceSize = remaining < AudiorouteStatePieceSize ? remaining : AudiorouteStatePieceSize;
+  memcpy(area, instance->state_data + offset, pieceSize);
+  module->state_total = instance->state_total;
+  module->state_size = pieceSize;
+  if (pieceSize == remaining) free_state(instance);
+}
+
+// The host gives the piece of the state at module->state_offset. The module takes its state when it has the last
+static void set_state_piece(audio_instance_runner *instance, audio_module *module) {
+  audio_module_runner *amr = instance->connection;
+  if (!amr->set_state) return;
+  const char *state = (const char *) amr->shm_ptr + module->state_buffer;
+  const int offset = module->state_offset, pieceSize = module->state_size, total = module->state_total;
+  if (pieceSize <= 0 || pieceSize > AudiorouteStatePieceSize || offset < 0 || pieceSize > total - offset) return;
+  if (total > AudiorouteStatePieceSize) {
+    if (0 == offset && !allocate_state(instance, total)) {
+      LOGW("Audioroute can't take a state of %d bytes", total);
+      return;
+    }
+    if (NULL == instance->state_data || total != instance->state_total || offset != instance->state_received) {
+      free_state(instance); // Not the piece that comes next: the instance stays as it is
+      return;
+    }
+    memcpy(instance->state_data + offset, state, pieceSize);
+    instance->state_received += pieceSize;
+    if (instance->state_received < total) return;
+    state = instance->state_data;
+  } else if (pieceSize != total) return;
+  amr->set_state(amr->context, module->instance_index, state, total);
+  onInstanceStateSet(module->instance_index);
+  free_state(instance);
+}
+
 // Module side. The thread of an instance: waits for the host to ask it something, in the audio_module of its slot
 static void *run_module(void *arg) {
   audio_instance_runner *instance = (audio_instance_runner *) arg;
@@ -415,6 +517,7 @@ static void *run_module(void *arg) {
         released = true;
         // The host uses the slot for another instance as soon as it's told that this one is done: from here on the
         // slot is not this thread's any more
+        free_state(instance);
         instance->alive=0;
         instance->known=0;
         instance->started=0;
@@ -434,16 +537,11 @@ static void *run_module(void *arg) {
                                      connectedInputBuses, connectedOutputBuses);
         }
         break;
-      case CALLBACK_TYPE_GET_STATE: {
-        int size = amr->get_state ? amr->get_state(amr->context, module->instance_index, (char *) amr->shm_ptr + module->state_buffer, AudiorouteMaxStateSize) : 0;
-        module->state_size = size < 0 ? 0 : size > AudiorouteMaxStateSize ? AudiorouteMaxStateSize : size;
+      case CALLBACK_TYPE_GET_STATE:
+        get_state_piece(instance, module);
         break;
-      }
       case CALLBACK_TYPE_SET_STATE:
-        if (amr->set_state && module->state_size > 0 && module->state_size <= AudiorouteMaxStateSize) {
-          amr->set_state(amr->context, module->instance_index, (char *) amr->shm_ptr + module->state_buffer, module->state_size);
-          onInstanceStateSet(module->instance_index);
-        }
+        set_state_piece(instance, module);
         break;
       default:
         follow_host_core(module->host_cpu_plus_one-1);
@@ -466,6 +564,7 @@ static void *run_module(void *arg) {
 
   LOGI("Leaving run_module instance slot %d.", index);
   if(!released) {
+    free_state(instance);
     instance->alive=0;
     instance->started=0;
   }

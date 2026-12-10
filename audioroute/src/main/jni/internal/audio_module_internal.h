@@ -62,6 +62,9 @@ extern "C" {
 #define AudiorouteMaxFramesPerBuffer 8192
 #define AudiorouteSlotBufferChannels 2
 
+// The size of a slot's state area: the bigger states go through it in pieces
+#define AudiorouteStatePieceSize 65536
+
 typedef struct {
     int status;  // 0: none; 1: current; 2: slated for deletion
     int in_use;
@@ -138,10 +141,14 @@ typedef struct {
     // AudiorouteProcessResult flags the module sets for the buffer it just processed. Always 0 with the modules that don't set it
     int process_result;
 
-    // Protocol 12. The state of the instance travels in the state area of the slot: its size in bytes, and where
-    // the area is, in bytes from the start of the shared memory
+    // Protocol 12. The state of the instance travels in the state area of the slot, in pieces of at most
+    // AudiorouteStatePieceSize bytes: the size of the piece in the area, and where the area is, in bytes from the start
+    // of the shared memory
     int state_size;
     int64_t state_buffer;
+    // Where the piece is in the state, and the size of the whole state. Both in bytes
+    int state_offset;
+    int state_total;
 } audio_module;
 
 // The note info of the instances lives at the end of the shared memory, far from the audio buffers that grow from its
@@ -174,6 +181,11 @@ typedef struct {
     volatile int started; // Its thread exists, or is being created
     volatile int alive;
     volatile int known; // The module was told about the instance (onInstanceCreated) and not that it was released
+    // A state that doesn't fit in the state area of the slot, while it goes through it in pieces. Only the thread of
+    // the instance uses it
+    char *state_data;
+    int state_total;
+    int state_received; // The bytes that the host has given so far
 } audio_instance_runner;
 
 // Module side. The connection of the module to a host: the shared memory and the threads of the instances
@@ -240,13 +252,19 @@ int audioroute_process_non_interleaved(void *engine_ptr, int index, float *buffe
 // Ideally the initialize() call should be performed before your audio engine starts or before adding the module to your engine
 int audioroute_initialize(void *engine_ptr, int index, int framesPerBuffer, int nChannels, int sampleRate, int instance_index, int connectedInputBuses[MaxNumBuses], int connectedOutputBuses[MaxNumBuses]);
 
-// Host side. The instance writes its state into buffer, at most maxSize bytes. Returns its size: 0 if the module
-// doesn't save any, or is a protocol 11 one. Negative if the module didn't answer.
+// Host side. Returns the buffer that audioroute_get_state writes the state into, of size bytes (at most
+// AudiorouteMaxStateSize), or NULL if it can't. It's called once, and only when the instance has a state
+typedef void *(*audioroute_allocate_state_t)(void *context, int size);
+
+// Host side. Asks the instance for its state, and writes it in the buffer that allocate returns. Returns its size:
+// 0 if the module doesn't save any, or is a protocol 11 one. Negative if it failed: AudiorouteStateNoAnswer if the
+// module didn't answer in time, and the buffer is not to be used.
 // Like audioroute_initialize, must not be called while audioroute_process is running for the same slot
-int audioroute_get_state(void *engine_ptr, int index, int instance_index, void *buffer, int maxSize);
+#define AudiorouteStateNoAnswer -1
+int audioroute_get_state(void *engine_ptr, int index, int instance_index, audioroute_allocate_state_t allocate, void *allocate_context);
 
 // Host side. Gives the instance the state that audioroute_get_state returned. Returns 0 if successful (also when the
-// module doesn't take any)
+// module doesn't take any), negative if it failed: AudiorouteStateNoAnswer if the module didn't answer in time
 int audioroute_set_state(void *engine_ptr, int index, int instance_index, const void *data, int size);
 
 // Host side. The protocol of the module that the engine is connected to, 0 until the module tells

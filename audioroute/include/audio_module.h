@@ -35,7 +35,7 @@
 #define AudiorouteMaxInstances 32
 
 // The biggest state that an instance can save in the host's project, in bytes (see audioroute_configure_state)
-#define AudiorouteMaxStateSize 65536
+#define AudiorouteMaxStateSize (64*1024*1024)
 
 #ifdef __cplusplus
 
@@ -220,12 +220,12 @@ void audioroute_configure(void *handle, audio_module_process_t process, initiali
  * State: optional. A module that wants the host to save its settings (patch, kit etc.) in the host's project, and
  * to get them back when the project is opened again, registers these callbacks with audioroute_configure_state.
  * Either can be NULL: without get_state the host saves nothing, without set_state the instances start from scratch.
- * The state is an opaque block of at most AudiorouteMaxStateSize bytes, a module with more to save can save a
- * reference to it (e.g. the name of a preset it keeps in its own storage).
+ * The state is an opaque block of at most AudiorouteMaxStateSize bytes.
  * Both are called on the audio thread of the instance, never while its process callback is running.
  */
 
-// Writes the state of the instance into buffer, at most maxSize bytes. Returns the number of bytes written
+// Writes the state of the instance into buffer and returns its size in bytes. When the state is bigger than maxSize
+// the callback writes nothing and returns the size it needs: it is called again with a buffer of that size
 typedef int (*audioroute_get_state_t)(void *context, int instance_index, void *buffer, int maxSize);
 
 // The instance takes the state that an earlier get_state returned, possibly in another session

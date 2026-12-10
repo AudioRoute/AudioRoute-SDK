@@ -59,7 +59,7 @@ static size_t get_slot_buffer_offset(int index) {
 }
 
 static size_t get_slot_state_offset(int index) {
-  return AUDIOROUTE_LEGACY_SHM_SIZE + (MAX_MODULES - 1) * SLOT_BUFFER_BYTES + (size_t) index * AudiorouteMaxStateSize;
+  return AUDIOROUTE_LEGACY_SHM_SIZE + (MAX_MODULES - 1) * SLOT_BUFFER_BYTES + (size_t) index * AudiorouteStatePieceSize;
 }
 
 static int is_layout_valid() {

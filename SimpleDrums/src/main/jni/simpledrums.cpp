@@ -45,7 +45,7 @@ const int32_t StateVersion = 1;
 
 static int GetStateFunc(void *context, int instanceIndex, void *buffer, int maxSize)
 {
-    if (maxSize < (int)sizeof(SimpleDrumsState)) return 0;
+    if (maxSize < (int)sizeof(SimpleDrumsState)) return sizeof(SimpleDrumsState); // Called again with a buffer that fits it
     const SimpleDrumsState state = { StateVersion, ((SimpleDrumsData *)context)->Instance(instanceIndex).kit.load() };
     memcpy(buffer, &state, sizeof(state));
     return sizeof(state);
