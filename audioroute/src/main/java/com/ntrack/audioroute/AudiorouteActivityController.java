@@ -52,6 +52,11 @@ public class AudiorouteActivityController {
     public static final String IntentForceInstanceResuscitating="force_instance_resuscitating";
     public static final String IntentEngineData="audiorouteenginedata";
     public static final String IntentProtocolVersion="audiorouteprotver";
+    // The latest protocol the host speaks. The hosts that send it also speak the earlier ones down to the one they
+    // send as IntentProtocolVersion, which is all that the modules built before this look at
+    public static final String IntentProtocolVersionMax="audiorouteprotvermax";
+    // The id that the host gave to the instance it is creating, or bringing back
+    public static final String IntentInstanceSlot="audiorouteinstanceslot";
 
     public static final String IntentReturningFromApp="audioroutereturningfromapp";
     public static final String IntentAudiorouteModuleIndex="audioroutemoduleindex";
@@ -199,7 +204,7 @@ public class AudiorouteActivityController {
     }
     void doConnectModule()
     {
-        int moduleIndex=module.configure(moduleLabel, engineData, new AudioModule.IModuleDisconnectListener() {
+        int moduleIndex=module.configure(moduleLabel, engineData, protocolVersion, new AudioModule.IModuleDisconnectListener() {
             @Override
             public void onConnectionShutDown() {
                 connected=false;
@@ -218,6 +223,7 @@ public class AudiorouteActivityController {
                 }
             }
         });
+        module.syncInstances();
         AcquireHostPackageName();
         if(listener!=null) listener.onRouteConnected();
         CheckGoBackToApp();
@@ -238,13 +244,17 @@ public class AudiorouteActivityController {
                     //audioroute.switchBackToCallingAppIfAny(activityParent.getPackageName());
                     if(module==null) return;
                     if (gobacktoapp != null && gobacktoapp.length() > 0) {
+                        // The instances that the host created, or is bringing back, start processing. The host tells the
+                        // id of the one it's asking for, the hosts of protocol 11 only have instance 0
+                        module.syncInstances();
                         if(forceInstanceIdOnResuscitate!=-1) {
                             module.setCurrentInstanceId(forceInstanceIdOnResuscitate);
                         } else if(requestingNewInstance) {
-                            module.createNewInstanceIndex();
+                            module.setCurrentInstanceId(instanceSlot!=-1 ? instanceSlot : 0);
                         }
                         requestingNewInstance=false;
                         forceInstanceIdOnResuscitate=-1;
+                        instanceSlot=-1;
                         AcquireHostPackageName();
                         gobacktoapp = null;
                         doSwitchToHostApp(true);
@@ -260,8 +270,9 @@ public class AudiorouteActivityController {
         Intent launchIntent = activityParent.getPackageManager().getLaunchIntentForPackage(hostPackageName);
         if (launchIntent != null) {
             launchIntent.putExtra(IntentReturningFromApp, activityParent.getPackageName());
-            launchIntent.putExtra(IntentProtocolVersion, AudioModule.getProtocolVersion());
-            launchIntent.putExtra(IntentAudiorouteModuleIndex, module.getModuleIndex());
+            launchIntent.putExtra(IntentProtocolVersion, protocolVersion);
+            // The instance is the slot of the host's shared memory that it processes in: one id for both
+            launchIntent.putExtra(IntentAudiorouteModuleIndex, module.getCurrentInstanceId());
             launchIntent.putExtra(IntentAudiorouteInstanceIndex, module.getCurrentInstanceId());
             launchIntent.putExtra(IntentAudiorouteModuleCreated, onModuleCreated ? 1 : 0);
             activityParent.startActivity(launchIntent);
@@ -328,9 +339,13 @@ public class AudiorouteActivityController {
         isIntentConnecting=intent.hasExtra(AudiorouteActivityController.IntentGoBackToApp);
         requestingNewInstance=intent.getBooleanExtra(IntentRequestingNewInstance, false);
         isFirstInstance=intent.getBooleanExtra(IntentIsFirstInstance, false);
+        if(intent.hasExtra(IntentProtocolVersion)&&(isFirstInstance||!isConnected())) {
+            // The latest protocol that both speak. A host built before IntentProtocolVersionMax speaks one only
+            int hostProtocolVersion=intent.getIntExtra(IntentProtocolVersionMax, intent.getIntExtra(IntentProtocolVersion, 0));
+            protocolVersion=Math.min(hostProtocolVersion, AudioModule.getProtocolVersion());
+        }
         if(isFirstInstance) {
-            int protocolVersion=intent.getIntExtra(IntentProtocolVersion, 0);
-            if(protocolVersion!= AudioModule.getProtocolVersion())
+            if(protocolVersion<AudioModule.getMinProtocolVersion())
             {
                 onResumeConnect=0;
                 forcedDisconnect=false;
@@ -356,12 +371,15 @@ public class AudiorouteActivityController {
         doNewIntent(intent, false);
     }
     int forceInstanceIdOnResuscitate=-1;
+    int instanceSlot=-1;
+    int protocolVersion=AudioModule.getProtocolVersion(); // The one agreed on with the host when it connected
     int engineData=-1;
     Messenger messenger;
     void processExtraIntentParams(Intent intent, final boolean doConnection)
     {
         if(gobacktoapp==null||gobacktoapp.isEmpty()) gobacktoapp=intent.getStringExtra(IntentGoBackToApp);
         forceInstanceIdOnResuscitate=intent.getIntExtra(IntentForceInstanceResuscitating, -1);
+        instanceSlot=intent.getIntExtra(IntentInstanceSlot, -1);
         engineData=-1;
         /*ParcelFileDescriptor fd = intent.getParcelableExtra(IntentEngineData);
         if(null!=fd)

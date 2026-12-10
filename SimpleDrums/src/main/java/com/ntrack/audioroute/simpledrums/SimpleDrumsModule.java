@@ -33,11 +33,18 @@ public class SimpleDrumsModule extends AudioModule {
     return ptr != 0;
   }
 
+  // The host created an instance. If it has a state saved for it, it gives it to the instance right after
   @Override
-  public void createNewInstanceIndex() {
-    super.createNewInstanceIndex();
-    SimpleDrumsActivity.setKit(getCurrentInstanceId(), 0); // New instances start from the first kit
-    publishNoteInfo();
+  public void onInstanceCreated(int instanceId) {
+    SimpleDrumsActivity.setKit(instanceId, 0); // New instances start from the first kit
+    if (ptr != 0) publishNoteInfo(instanceId);
+  }
+
+  // The instance has the kit that the host had saved: the host is told its notes, and the app shows it
+  @Override
+  public void onInstanceStateRestored(int instanceId) {
+    if (ptr != 0) publishNoteInfo(instanceId);
+    theActivity.updateUI();
   }
 
   // Also the instances that the host brings back must tell it their notes

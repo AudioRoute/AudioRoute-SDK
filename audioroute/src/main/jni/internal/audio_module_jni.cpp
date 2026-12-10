@@ -26,6 +26,12 @@ Java_com_ntrack_audioroute_AudioModule_getProtocolVersion
   return AUDIOROUTE_PROTOCOL_VERSION;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_ntrack_audioroute_AudioModule_getMinProtocolVersion
+(JNIEnv *env, jclass cls) {
+  return AUDIOROUTE_MIN_PROTOCOL_VERSION;
+}
+
 #define AudiorouteAndroidJavaClassNAME AudiorouteAndroidJavaClass
 struct AudiorouteAndroidJavaClassNAME
 {
@@ -121,6 +127,8 @@ pthread_key_t AudiorouteAndroidJavaClassNAME::threadDetachKey = CreateThreadDeta
 struct AudioModuleNative : public AudiorouteAndroidJavaClassNAME
 {
     jmethodID onConnectionShutdownID=0;
+    jmethodID onInstanceReleasedID=0;
+    jmethodID onInstanceStateSetID=0;
 
     AudioModuleNative()
     {
@@ -130,14 +138,32 @@ struct AudioModuleNative : public AudiorouteAndroidJavaClassNAME
     {
         SetupJavaClassAndObjectReferences(env, inObject);
         InitMethod(onConnectionShutdownID, "onConnectionShutdown", "()V", env);
+        InitMethod(onInstanceReleasedID, "onInstanceReleasedNative", "(I)V", env);
+        InitMethod(onInstanceStateSetID, "onInstanceStateSetNative", "(I)V", env);
     }
-    void onShutdown() // Called by runner thread that's exiting, calls DetachCurrentThread at end
+    // Called by the thread of an instance, that stays attached until it ends
+    void onStateSet(int instanceIndex)
+    {
+        if (theJavaObject==NULL || onInstanceStateSetID == NULL) return;
+        JNIEnv* env = GetEnv();
+        env->CallVoidMethod(theJavaObject, onInstanceStateSetID, (jint)instanceIndex);
+        CheckForException(__PRETTY_FUNCTION__,env);
+    }
+    // Called by the thread of an instance that's exiting, calls DetachCurrentThread at end
+    void onRunnerExited(int index, bool released, bool isLast)
     {
         if (theJavaObject==NULL || onConnectionShutdownID == NULL) return;
+        if (!released && !isLast) return; // Nothing to tell the module
         JNIEnv* env = GetEnv();
-        env->CallVoidMethod(theJavaObject, onConnectionShutdownID);
-        CheckForException(__PRETTY_FUNCTION__,env);
-
+        if (released && onInstanceReleasedID) {
+            env->CallVoidMethod(theJavaObject, onInstanceReleasedID, (jint)index);
+            CheckForException(__PRETTY_FUNCTION__,env);
+        }
+        if (isLast) {
+            env->CallVoidMethod(theJavaObject, onConnectionShutdownID);
+            CheckForException(__PRETTY_FUNCTION__,env);
+        }
+        pthread_setspecific(threadDetachKey, NULL); // Detached here, not again when the thread ends
         DetachCurrentThread(env);
     }
     bool IsInitialized()
@@ -190,9 +216,25 @@ extern "C" JNIEXPORT jint JNICALL Java_com_ntrack_audioroute_AudioModule_getSamp
   return module->sample_rate;
 }
 
-void onModuleReleased()
+void onInstanceRunnerExited(int index, bool released, bool isLast)
 {
-    audioModuleNative.onShutdown();
+    audioModuleNative.onRunnerExited(index, released, isLast);
+}
+
+void onInstanceStateSet(int instanceIndex)
+{
+    audioModuleNative.onStateSet(instanceIndex);
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_ntrack_audioroute_AudioModule_syncInstancesNative(JNIEnv *env, jobject obj, jlong p)
+{
+    return (jint) audioroute_sync_instances((audio_module_runner *) p);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_ntrack_audioroute_AudioModule_audiorouteModuleConfigureState(JNIEnv *env, jobject obj, jlong p, jlong get_state, jlong set_state)
+{
+    if(0==p) return;
+    audioroute_configure_state((void *) p, (audioroute_get_state_t)get_state, (audioroute_set_state_t)set_state);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_ntrack_audioroute_AudioModule_audiorouteModuleConfigure(JNIEnv *env, jobject obj, jlong p, jlong process_func, jlong init_func, jlong data)

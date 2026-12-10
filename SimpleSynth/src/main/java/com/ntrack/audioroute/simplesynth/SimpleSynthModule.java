@@ -44,14 +44,25 @@ public class SimpleSynthModule extends AudioModule {
     ptr = configureNativeComponents(handle, channels);
     return ptr != 0;
   }
-  @Override public void createNewInstanceIndex()
+  // The host created an instance: it starts from the default settings and tells the host its notes. If the host has
+  // a state saved for it, it gives it to the instance right after (see set_state_func in simplesynth.cpp)
+  @Override public void onInstanceCreated(int instanceId)
   {
-    super.createNewInstanceIndex();
     if (ptr == 0) {
       Log.d("AudiorouteSimpleSynth", "Module has not been configured.");
       return;
     }
-    configureNativeInstance(handle, ptr, instanceIndex);
+    configureNativeInstance(handle, ptr, instanceId);
+  }
+  // The id of an instance that the host removed goes to the next one it creates, which starts over in
+  // onInstanceCreated: this synth keeps nothing else for its instances
+  @Override public void onInstanceReleased(int instanceId)
+  {
+    Log.d("AudiorouteSimpleSynth", "Instance released: "+instanceId);
+  }
+  @Override public void onInstanceStateRestored(int instanceId)
+  {
+    theActivity.onInstanceStateRestored();
   }
 
   @Override

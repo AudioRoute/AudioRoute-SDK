@@ -29,7 +29,11 @@
 #include <time.h>
 #include <sched.h>
 
-void onModuleReleased();
+// audio_module_jni.cpp. The thread of an instance is leaving: released if the host said that the instance is gone,
+// isLast if no other instance has a thread, i.e. the module is not connected any more
+void onInstanceRunnerExited(int index, bool released, bool isLast);
+// audio_module_jni.cpp. The instance took the state that the host gave it: the module's Java side is told
+void onInstanceStateSet(int instanceIndex);
 
 audio_module *audioroute_get_audio_module(void *p, int index) {
   return ((audio_module *) p) + index;
@@ -55,23 +59,29 @@ simple_barrier_t *audioroute_get_barrier(void *p, ptrdiff_t offset) {
 #endif
 }
 
+
 #include <cassert>
 extern "C" void add_nsecs(struct timespec *t, int dt);
 #define ONE_BILLION 1000000000
-#define REPORT_TIMEOUT 100000
 #define INIT_PROC_TIMEOUT_SEC 10
+#define KEEPALIVE_TIMEOUT_SEC 1
+#define SHUTDOWN_TIMEOUT_SEC 1
+#define STATE_TIMEOUT_SEC 2
 #define RELEASE_PROCESS_TIMEOUT_SECONDS 5
 #define DEBUG_PROCESS_TIMEOUT_SECONDS 5 // 500
-#define DEBUG_STARTUP_TIMEOUT_SECONDS 100 // 300
-#define RELEASE_STARTUP_TIMEOUT_SECONDS 5
+#define STARTUP_TIMEOUT_SECONDS 5
 extern "C" void *getShmFromEngine(void *engine);
 
 extern "C" void setEngineParameters(void *engine, int sampleRate, int nChannels, int framesPerBuffer);
 
+// The protocol 11 modules take any type they don't know for CALLBACK_TYPE_PROCESS: they must not get the ones after
+// CALLBACK_TYPE_KEEPALIVE
 #define CALLBACK_TYPE_SHUTDOWN 100
 #define CALLBACK_TYPE_PROCESS 0
 #define CALLBACK_TYPE_INITIALIZE 1
 #define CALLBACK_TYPE_KEEPALIVE 2
+#define CALLBACK_TYPE_GET_STATE 3
+#define CALLBACK_TYPE_SET_STATE 4
 
 #define AUDIOROUTE_CALLBACK_RESULT_SUCCESS 1000
 #define AUDIOROUTE_CALLBACK_RESULT_UNDEFINED -10
@@ -82,29 +92,46 @@ extern "C" void setEngineParameters(void *engine, int sampleRate, int nChannels,
 #define SB_LOCK_SANITY_CHECK(x, msg) sb_sanity_check_log(x, msg);
 #endif
 
+static bool is_valid_slot(int index) {
+    return index >= 0 && index < AudiorouteMaxInstances;
+}
+
+static audio_module *get_engine_module(void *engine, int index) {
+    return is_valid_slot(index) ? audioroute_get_audio_module(getShmFromEngine(engine), index) : NULL;
+}
+
+// Host side. Wakes the thread of the slot, that finds what it's asked in the audio_module, and waits for it to be done.
+// Returns 0 if it was. A slot whose thread was never started has no one to wait for
+static int call_module(void *shm_ptr, audio_module *module, int timeoutSeconds) {
+    simple_lock_barrier_t *ready = audioroute_get_lock(shm_ptr, module->ready);
+    if (0 == ready->runnerThreadId) return -1;
+    struct timespec deadline;
+    clock_gettime(AUDIOROUTE_LOCK_TIMEBASE, &deadline);
+    deadline.tv_sec += timeoutSeconds;
+    sb_wake(audioroute_get_barrier(shm_ptr, module->wake));
+    return sb_wait_and_reset_lock(ready, &deadline);
+}
+
+// Host side. The thread of the slot didn't answer in time: it is told to leave when it gets to it, because the host
+// is not waiting for it any more
+static void give_up_module(void *shm_ptr, audio_module *module) {
+    module->isAlive = 0;
+    module->host_gave_up = 1;
+    sb_wake(audioroute_get_barrier(shm_ptr, module->wake));
+}
+
 extern "C" int audioroute_kill_module_runner(void *engine, int index, int instance_index)
 {
     void *shm_ptr=getShmFromEngine(engine);
-    audio_module *module = audioroute_get_audio_module(shm_ptr, index);
+    audio_module *module = get_engine_module(engine, index);
     if(NULL==module) return -2;
     module->callbackType=CALLBACK_TYPE_SHUTDOWN; // Kill type
     module->instance_index=instance_index;
 
-    struct timespec deadline;
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    add_nsecs(&deadline, REPORT_TIMEOUT);  // 0.1ms deadline for clients to report.
-    bool in_use = sb_wait_and_clear(audioroute_get_barrier(shm_ptr, module->report), &deadline) == 0;
-
-    //sb_clobber(audioroute_get_barrier(shm_ptr, module->ready));
-
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec+=INIT_PROC_TIMEOUT_SEC;
-
-    sb_wake(audioroute_get_barrier(shm_ptr, module->wake));
-
     int ret = -1;
-    if(in_use) // wait only if module responded to report
-        ret=sb_wait_lock(audioroute_get_lock(shm_ptr, module->ready), &deadline);
+    if(module->isAlive) ret=call_module(shm_ptr, module, SHUTDOWN_TIMEOUT_SEC); // So that the slot can be used again right away
+    else sb_wake(audioroute_get_barrier(shm_ptr, module->wake)); // A thread that is not answering leaves when it gets to it
+    module->isAlive=0;
     return ret;
 }
 
@@ -112,10 +139,15 @@ extern "C" int audioroute_initialize(void *engine, int index, int framesPerBuffe
 {
     void *shm_ptr=getShmFromEngine(engine);
     setEngineParameters(engine, sampleRate, nChannels, framesPerBuffer);
-    int indexActual=0;
-    audio_module *module = audioroute_get_audio_module(shm_ptr, indexActual);
+    audio_module *module = get_engine_module(engine, index < 0 ? 0 : index);
     if(NULL==module) return -2;
-    module->buffer_frames=framesPerBuffer;
+    if(index<0) {
+        module->isAlive=0;
+        LOGD("Audioroute initialize module index -1 aborting");
+        return -1;
+    }
+    // Longer buffers reach the module in pieces, see audioroute_process
+    module->buffer_frames=framesPerBuffer < AudiorouteMaxFramesPerBuffer ? framesPerBuffer : AudiorouteMaxFramesPerBuffer;
     module->sample_rate=sampleRate;
     module->input_channels=module->output_channels=nChannels;
     module->is_hosted=1;
@@ -132,70 +164,83 @@ extern "C" int audioroute_initialize(void *engine, int index, int framesPerBuffe
         if(connectedOutputBuses[i])
             module->numOutputBuses++;
 
-    if(index<0) {
-        module->isAlive=0;
-        LOGD("Audioroute initialize module index -1 aborting");
-        return -1;
+    int ret = call_module(shm_ptr, module, INIT_PROC_TIMEOUT_SEC);
+    module->is_hosted = 0;
+    if(0!=ret) {
+        LOGD("Audioroute initialize timed out");
     }
-
-   struct timespec deadline;
-  /*   clock_gettime(CLOCK_MONOTONIC, &deadline);
-    add_nsecs(&deadline, REPORT_TIMEOUT);  // 0.1ms deadline for clients to report.
-    bool in_use =
-            sb_wait_and_clear(audioroute_get_barrier(shm_ptr, module->report), &deadline) == 0;
-
-    if (in_use) */{
-        //sb_clobber(audioroute_get_barrier(shm_ptr, module->ready));
-
-        clock_gettime(AUDIOROUTE_LOCK_TIMEBASE, &deadline);
-        deadline.tv_sec+=INIT_PROC_TIMEOUT_SEC;
-
-        sb_wake(audioroute_get_barrier(shm_ptr, module->wake));
-        int ret = sb_wait_and_reset_lock(audioroute_get_lock(shm_ptr, module->ready), &deadline);
-        module->is_hosted = 0;
-        if(0!=ret) {
-            LOGD("Audioroute initialize timed out");
-        }
-        return ret;
-    }
-    return -1;
+    return ret;
 }
 
-extern "C" int audioroute_keepalive(void *engine)
+extern "C" int audioroute_keepalive(void *engine, int index)
 {
     void *shm_ptr=getShmFromEngine(engine);
-    audio_module *module = audioroute_get_audio_module(shm_ptr, 0);
+    audio_module *module = get_engine_module(engine, index);
     if(NULL==module) return -2;
     module->callbackType=CALLBACK_TYPE_KEEPALIVE;
 
     module->isAlive=1;
-    //sb_clobber(audioroute_get_barrier(shm_ptr, module->ready));
-
-    struct timespec deadline;
-    clock_gettime(AUDIOROUTE_LOCK_TIMEBASE, &deadline);
-    deadline.tv_sec+=1; // 1 second timeout
-
-    sb_wake(audioroute_get_barrier(shm_ptr, module->wake));
-    int ret=sb_wait_and_reset_lock(audioroute_get_lock(shm_ptr, module->ready), &deadline);
+    int ret=call_module(shm_ptr, module, KEEPALIVE_TIMEOUT_SEC);
     if(module->callbackType!=AUDIOROUTE_CALLBACK_RESULT_SUCCESS)
         ret=-1;
     if(0!=ret) module->isAlive=0;
     return ret;
 }
 
-extern "C" int audioroute_process(void *engine, int index, float *bufferL, int strideL, float *bufferR, int strideR, int framesPerBuffer, int nChannels, int sampleRate, MusicEvent *events, int eventsNum,  int instance_index, struct AudiorouteTimeInfo *timeInfo)
+// The state of the instance is asked for, and given back, in the state area of its slot. The protocol 11 modules have none
+static bool has_state(void *engine, audio_module *module)
+{
+    return NULL!=module && audioroute_get_module_protocol(engine)>=12 && module->state_buffer>0;
+}
+
+extern "C" int audioroute_get_state(void *engine, int index, int instance_index, void *buffer, int maxSize)
 {
     void *shm_ptr=getShmFromEngine(engine);
-    audio_module *module = audioroute_get_audio_module(shm_ptr, index);
-    if(NULL==module) return -2;
+    audio_module *module = get_engine_module(engine, index);
+    if(!has_state(engine, module)) return 0;
+    module->callbackType=CALLBACK_TYPE_GET_STATE;
+    module->instance_index=instance_index;
+    module->state_size=0;
+    if(0!=call_module(shm_ptr, module, STATE_TIMEOUT_SEC)) {
+        LOGD("Audioroute get state timed out");
+        give_up_module(shm_ptr, module);
+        return -1;
+    }
+    int size=module->state_size;
+    if(size>AudiorouteMaxStateSize) size=AudiorouteMaxStateSize;
+    if(size>maxSize) size=maxSize;
+    if(size<=0) return 0;
+    memcpy(buffer, (char *)shm_ptr+module->state_buffer, size);
+    return size;
+}
 
+extern "C" int audioroute_set_state(void *engine, int index, int instance_index, const void *data, int size)
+{
+    void *shm_ptr=getShmFromEngine(engine);
+    audio_module *module = get_engine_module(engine, index);
+    if(!has_state(engine, module) || size<=0 || NULL==data) return 0;
+    if(size>AudiorouteMaxStateSize) return -2;
+    memcpy((char *)shm_ptr+module->state_buffer, data, size);
+    module->callbackType=CALLBACK_TYPE_SET_STATE;
+    module->instance_index=instance_index;
+    module->state_size=size;
+    if(0!=call_module(shm_ptr, module, STATE_TIMEOUT_SEC)) {
+        LOGD("Audioroute set state timed out");
+        give_up_module(shm_ptr, module);
+        return -1;
+    }
+    return 0;
+}
+
+// Processes a buffer that fits in the buffers of the slot
+static int process_piece(void *shm_ptr, audio_module *module, float *bufferL, int strideL, float *bufferR, int strideR, int framesPerBuffer, int nChannels, int sampleRate, MusicEvent *events, int eventsNum,  int instance_index, struct AudiorouteTimeInfo *timeInfo)
+{
     SB_LOCK_SANITY_CHECK(audioroute_get_lock(shm_ptr, module->ready), "process start");
 
     module->is_hosted=1;
     module->callbackType=CALLBACK_TYPE_PROCESS;
     float *input_buffer = audioroute_get_audio_buffer(shm_ptr, module->input_buffer);
     float *output_buffer = audioroute_get_audio_buffer(shm_ptr, module->output_buffer);
-    //assert(framesPerBuffer<=module->buffer_frames);
 
     if(nChannels==1) {
         for (int i = 0; i < framesPerBuffer; ++i) {
@@ -210,8 +255,8 @@ extern "C" int audioroute_process(void *engine, int index, float *bufferL, int s
         }
     }
 
-  module->buffer_frames=framesPerBuffer;
-  module->sample_rate=sampleRate;
+    module->buffer_frames=framesPerBuffer;
+    module->sample_rate=sampleRate;
     module->instance_index=instance_index;
 
     if(eventsNum>MaxEventsPerBufferLimit) eventsNum=MaxEventsPerBufferLimit;
@@ -226,58 +271,66 @@ extern "C" int audioroute_process(void *engine, int index, float *bufferL, int s
 
     SB_LOCK_SANITY_CHECK(audioroute_get_lock(shm_ptr, module->ready), "process events copied");
 
-  struct timespec deadline;
-    /*clock_gettime(CLOCK_MONOTONIC, &deadline);
-    add_nsecs(&deadline, REPORT_TIMEOUT);  // 0.1ms deadline for clients to report.
-    bool in_use =
-            sb_wait_and_clear(audioroute_get_barrier(shm_ptr, module->report), &deadline) == 0;
-
-    if (in_use) */
-    {
-      module->isAlive=1;
-      //sb_clobber(audioroute_get_barrier(shm_ptr, module->ready));
-
-    clock_gettime(AUDIOROUTE_LOCK_TIMEBASE, &deadline);
+    module->isAlive=1;
 #ifdef NDEBUG
-//        int dt = (ONE_BILLION / sampleRate + 1) * framesPerBuffer;
-//    add_nsecs(&deadline, 2 * dt);  // Two-buffer-period processing deadline.
-        deadline.tv_sec+=RELEASE_PROCESS_TIMEOUT_SECONDS;
+    int ret=call_module(shm_ptr, module, RELEASE_PROCESS_TIMEOUT_SECONDS);
 #else
-      deadline.tv_sec+=DEBUG_PROCESS_TIMEOUT_SECONDS;
+    int ret=call_module(shm_ptr, module, DEBUG_PROCESS_TIMEOUT_SECONDS);
 #endif
-
-    sb_wake(audioroute_get_barrier(shm_ptr, module->wake));
-        SB_LOCK_SANITY_CHECK(audioroute_get_lock(shm_ptr, module->ready), "process woken");
-    int ret=sb_wait_and_reset_lock(audioroute_get_lock(shm_ptr, module->ready), &deadline);
     module->is_hosted=0;
     if(0!=ret)
     {
-      // Wait timed out
-      //assert(false);
+        // Wait timed out
         LOGD("Audioroute process timeout (%d)", ret);
-        module->isAlive=0;
-        module->host_gave_up=1;
-        sb_wake(audioroute_get_barrier(shm_ptr, module->wake));
-      return ret<0 ? ret : -1;
+        give_up_module(shm_ptr, module);
+        return ret<0 ? ret : -1;
     }
-      if(nChannels==1) {
-          for (int i = 0; i < framesPerBuffer; ++i) {
-              bufferL[i]=output_buffer[i];
-          }
-      } else {
-          int indl = 0, indr = 0;
-          int inddestR = framesPerBuffer;
-          for (int i = 0; i < framesPerBuffer; ++i, indl += strideL, indr += strideR) {
-              bufferL[indl] = output_buffer[i];
-              bufferR[indr] = output_buffer[inddestR++];
-          }
-      }
-  } /*else {
-      module->isAlive=0;
-      return 1;
-  }*/
-  SB_LOCK_SANITY_CHECK(audioroute_get_lock(shm_ptr, module->ready), "process end");
-  return module->process_result>0 ? module->process_result : 0;
+    if(nChannels==1) {
+        for (int i = 0; i < framesPerBuffer; ++i) {
+            bufferL[i]=output_buffer[i];
+        }
+    } else {
+        int indl = 0, indr = 0;
+        int inddestR = framesPerBuffer;
+        for (int i = 0; i < framesPerBuffer; ++i, indl += strideL, indr += strideR) {
+            bufferL[indl] = output_buffer[i];
+            bufferR[indr] = output_buffer[inddestR++];
+        }
+    }
+    SB_LOCK_SANITY_CHECK(audioroute_get_lock(shm_ptr, module->ready), "process end");
+    return module->process_result>0 ? module->process_result : 0;
+}
+
+extern "C" int audioroute_process(void *engine, int index, float *bufferL, int strideL, float *bufferR, int strideR, int framesPerBuffer, int nChannels, int sampleRate, MusicEvent *events, int eventsNum,  int instance_index, struct AudiorouteTimeInfo *timeInfo)
+{
+    void *shm_ptr=getShmFromEngine(engine);
+    audio_module *module = get_engine_module(engine, index);
+    if(NULL==module) return -2;
+    if(framesPerBuffer<=AudiorouteMaxFramesPerBuffer)
+        return process_piece(shm_ptr, module, bufferL, strideL, bufferR, strideR, framesPerBuffer, nChannels, sampleRate, events, eventsNum, instance_index, timeInfo);
+
+    // A buffer longer than the ones of the slot is processed in pieces, each with the events that fall in it
+    int result=0;
+    MusicEvent pieceEvents[MaxEventsPerBufferLimit];
+    for(int start=0; start<framesPerBuffer; start+=AudiorouteMaxFramesPerBuffer)
+    {
+        const int pieceFrames=framesPerBuffer-start<AudiorouteMaxFramesPerBuffer ? framesPerBuffer-start : AudiorouteMaxFramesPerBuffer;
+        const bool isFirst=0==start, isLast=start+pieceFrames>=framesPerBuffer;
+        int numPieceEvents=0;
+        for(int i=0; i<eventsNum && numPieceEvents<MaxEventsPerBufferLimit; ++i)
+        {
+            const int position=events[i].deltaFrames;
+            if((position<start && !isFirst) || (position>=start+pieceFrames && !isLast)) continue;
+            pieceEvents[numPieceEvents]=events[i];
+            pieceEvents[numPieceEvents++].deltaFrames=position-start;
+        }
+        struct AudiorouteTimeInfo pieceTimeInfo=*timeInfo;
+        pieceTimeInfo.sampleOffset+=start;
+        const int pieceResult=process_piece(shm_ptr, module, bufferL+start*(nChannels==1 ? 1 : strideL), strideL, nChannels==1 ? bufferR : bufferR+start*strideR, strideR, pieceFrames, nChannels, sampleRate, pieceEvents, numPieceEvents, instance_index, &pieceTimeInfo);
+        if(pieceResult<0) return pieceResult;
+        result|=pieceResult;
+    }
+    return result;
 }
 
 extern "C" int audioroute_process_interleaved(void *engine_ptr, int index, float *buffer_interleaved, int framesPerBuffer, int nChannels, int sampleRate, MusicEvent *events, int eventsNum,  int instance_index, struct AudiorouteTimeInfo *timeInfo)
@@ -288,15 +341,6 @@ extern "C" int audioroute_process_interleaved(void *engine_ptr, int index, float
 extern "C" int audioroute_process_non_interleaved(void *engine_ptr, int index, float *bufferL, float *bufferR, int framesPerBuffer, int nChannels, int sampleRate, MusicEvent *events, int eventsNum,  int instance_index, struct AudiorouteTimeInfo *timeInfo)
 {
     return audioroute_process(engine_ptr, index, bufferL, 1, bufferR, 1, framesPerBuffer, nChannels, sampleRate, events, eventsNum, instance_index, timeInfo);
-}
-
-#define AM_SIG_ALRM SIGRTMAX
-
-static __thread sigjmp_buf sig_env;
-
-static void signal_handler(int sig, siginfo_t *info, void *context) {
-  LOGI("Received signal %d.", sig);
-  siglongjmp(sig_env, 1);
 }
 
 // Keeps the module's processing thread on the core of the host's audio thread. The host wakes it for each buffer and
@@ -333,223 +377,217 @@ static int take_process_result(int instance_index) {
   return AudiorouteProcessNoteInfoChanged;
 }
 
+// Module side. The thread of an instance: waits for the host to ask it something, in the audio_module of its slot
 static void *run_module(void *arg) {
-  audio_module_runner *amr = (audio_module_runner *) arg;
+  audio_instance_runner *instance = (audio_instance_runner *) arg;
+  audio_module_runner *amr = instance->connection;
+  const int index = instance->index;
   sb_wake(&amr->launched);
-  audio_module *module = audioroute_get_audio_module(amr->shm_ptr, amr->index);
+  audio_module *module = audioroute_get_audio_module(amr->shm_ptr, index);
 
-    const int threadid=gettid();
-    timer_t timer;
-  struct sigevent evp;
-  evp.sigev_notify = SIGEV_THREAD_ID;
-  evp.sigev_signo = AM_SIG_ALRM;
-  evp.sigev_value.sival_ptr = module;
-  evp.sigev_notify_thread_id = threadid;
-  timer_create(CLOCK_MONOTONIC, &evp, &timer);
+  const int threadid=gettid();
+  LOGI("Entering run_module tid %d instance slot %d", threadid, index);
 
-  LOGI("Entering run_module tid %d", threadid);
+  bool abort=false;
+  bool released=false; // By the host: the instance is gone
 
-  struct itimerspec timeout;
-  timeout.it_interval.tv_sec = 0;
-  timeout.it_interval.tv_nsec = 0;
-#ifdef NDEBUG
-  timeout.it_value.tv_sec = RELEASE_STARTUP_TIMEOUT_SECONDS;  // 2 seconds timeout.
-#else
-  timeout.it_value.tv_sec = DEBUG_STARTUP_TIMEOUT_SECONDS;
-#endif
-  timeout.it_value.tv_nsec = 0;
+  module->host_gave_up=0;
 
-  struct itimerspec cancel;
-  cancel.it_interval.tv_sec = 0;
-  cancel.it_interval.tv_nsec = 0;
-  cancel.it_value.tv_sec = 0;
-  cancel.it_value.tv_nsec = 0;
+  sb_init_lock(audioroute_get_lock(amr->shm_ptr, module->ready), threadid);
+  sb_clobber_lock(audioroute_get_lock(amr->shm_ptr, module->ready)); // Take ownership of lock
+  instance->alive=1;
 
-    bool abort=false;
+  while (!abort) {
+    sb_wait_and_clear(audioroute_get_barrier(amr->shm_ptr, module->wake), NULL);
+    if (amr->done) {
+      LOGW("Runner is done");
+      break;
+    }
 
-    amr->alive=true;
-    amr->exited=false;
-    module->host_gave_up=0;
+    _ASSERT(amr->context);
+    switch(module->callbackType) {
+      case CALLBACK_TYPE_KEEPALIVE:
+        // NOP
+        module->callbackType=AUDIOROUTE_CALLBACK_RESULT_SUCCESS;
+        break;
+      case CALLBACK_TYPE_SHUTDOWN:
+        abort = true;
+        released = true;
+        // The host uses the slot for another instance as soon as it's told that this one is done: from here on the
+        // slot is not this thread's any more
+        instance->alive=0;
+        instance->known=0;
+        instance->started=0;
+        LOGW("Abort runner requested");
+        break;
+      case CALLBACK_TYPE_INITIALIZE:
+        if (amr->initialize_processing) {
+          int connectedInputBuses[MaxNumBuses]={0};
+          int connectedOutputBuses[MaxNumBuses]={0};
+          for(int i=0; i<module->numInputBuses && i<MaxNumBuses; ++i)
+            connectedInputBuses[i]=2;
+          for(int i=0; i<module->numOutputBuses && i<MaxNumBuses; ++i)
+            connectedOutputBuses[i]=2;
 
-    sb_init_lock(audioroute_get_lock(amr->shm_ptr, module->ready), threadid);
-    //sb_init_lock(audioroute_get_lock(amr->shm_ptr, module->wake), threadid);
-    //sb_init_lock(audioroute_get_lock(amr->shm_ptr, module->report), threadid);
-
-    sb_clobber_lock(audioroute_get_lock(amr->shm_ptr, module->ready)); // Take ownership of lock
-
-  //if (!sigsetjmp(sig_env, 1)) {
-    while (!abort) {
-      //sb_wake(audioroute_get_barrier(amr->shm_ptr, module->report));
-      sb_wait_and_clear(audioroute_get_barrier(amr->shm_ptr, module->wake), NULL);
-      if (amr->done) {
-          LOGW("Runner is done");
+          amr->initialize_processing(amr->context, module->sample_rate,
+                                     module->buffer_frames, module->instance_index,
+                                     connectedInputBuses, connectedOutputBuses);
+        }
+        break;
+      case CALLBACK_TYPE_GET_STATE: {
+        int size = amr->get_state ? amr->get_state(amr->context, module->instance_index, (char *) amr->shm_ptr + module->state_buffer, AudiorouteMaxStateSize) : 0;
+        module->state_size = size < 0 ? 0 : size > AudiorouteMaxStateSize ? AudiorouteMaxStateSize : size;
         break;
       }
-
-        //LOGD("RUNNER AWAKE");
-      /*if(!module->is_hosted)
-          audioroute_collect_input(amr->shm_ptr, amr->index);*/
-      //timer_settime(timer, 0, &timeout, NULL);  // Arm timer.
-
-      _ASSERT(amr->context);
-        switch(module->callbackType) {
-            case CALLBACK_TYPE_KEEPALIVE:
-                // NOP
-                module->callbackType=AUDIOROUTE_CALLBACK_RESULT_SUCCESS;
-                break;
-            case CALLBACK_TYPE_SHUTDOWN:
-                abort = true;
-                LOGW("Abort runner requested");
-                break;
-            case CALLBACK_TYPE_INITIALIZE:
-                if (amr->initialize_processing) {
-                    int connectedInputBuses[MaxNumBuses];
-                    int connectedOutputBuses[MaxNumBuses];
-                    for(int i=0; i<module->numInputBuses; ++i)
-                        connectedInputBuses[i]=2;
-                    for(int i=0; i<module->numOutputBuses; ++i)
-                        connectedOutputBuses[i]=2;
-
-                    amr->initialize_processing(amr->context, module->sample_rate,
-                                               module->buffer_frames, module->instance_index,
-                                               connectedInputBuses, connectedOutputBuses);
-                    _ASSERT(amr->context);
-                }
-                break;
-            default:
-                follow_host_core(module->host_cpu_plus_one-1);
-                amr->process(amr->context, module->sample_rate, module->buffer_frames,
-                             module->input_channels,
-                             audioroute_get_audio_buffer(amr->shm_ptr, module->input_buffer),
-                             module->output_channels,
-                             audioroute_get_audio_buffer(amr->shm_ptr, module->output_buffer),
-                             module->musicEvents, module->numEvents, module->instance_index, &module->timeInfo);
-                module->process_result = take_process_result(module->instance_index);
-                _ASSERT(amr->context);
-                break;
+      case CALLBACK_TYPE_SET_STATE:
+        if (amr->set_state && module->state_size > 0 && module->state_size <= AudiorouteMaxStateSize) {
+          amr->set_state(amr->context, module->instance_index, (char *) amr->shm_ptr + module->state_buffer, module->state_size);
+          onInstanceStateSet(module->instance_index);
         }
-        //timer_settime(timer, 0, &cancel, NULL);  // Disarm timer.
-        //LOGD("RUNNER SIGNALLING READY");
-        sb_wake_lock(audioroute_get_lock(amr->shm_ptr, module->ready));
-        //LOGD("RUNNER SIGNALLED READY");
-        if(module->host_gave_up) {
-            LOGD("Audioroute Host gave up");
-            break;
-        }
+        break;
+      default:
+        follow_host_core(module->host_cpu_plus_one-1);
+        if (amr->process)
+          amr->process(amr->context, module->sample_rate, module->buffer_frames,
+                       module->input_channels,
+                       audioroute_get_audio_buffer(amr->shm_ptr, module->input_buffer),
+                       module->output_channels,
+                       audioroute_get_audio_buffer(amr->shm_ptr, module->output_buffer),
+                       module->musicEvents, module->numEvents, module->instance_index, &module->timeInfo);
+        module->process_result = take_process_result(module->instance_index);
+        break;
     }
-  /*} else {
-    __sync_bool_compare_and_swap(&amr->timed_out, 0, 1);
-    // We can safely log now because we have already left the processing chain.
-    LOGW("Process callback interrupted after timeout; terminating thread.");
-  }*/
+    sb_wake_lock(audioroute_get_lock(amr->shm_ptr, module->ready));
+    if(!released && module->host_gave_up) {
+      LOGD("Audioroute Host gave up");
+      break;
+    }
+  }
 
-//  timer_delete(timer);
-  LOGI("Leaving run_module.");
-    onModuleReleased();
-    amr->exited=1;
-
-    //smi_unmap(amr->shm_ptr);
-    //free(amr);
-    //amr->shm_ptr=NULL;
+  LOGI("Leaving run_module instance slot %d.", index);
+  if(!released) {
+    instance->alive=0;
+    instance->started=0;
+  }
+  const bool isLast = 0 == __sync_sub_and_fetch(&amr->num_running, 1);
+  onInstanceRunnerExited(index, released, isLast);
   return NULL;
 }
 
+// Called by the audio thread of the OpenSL stream that start_instance opens: the thread of the instance is created
+// from there
 static void launch_thread(void *context, int sample_rate, int buffer_frames,
     int input_channels, const short *input_buffer,
     int output_channels, short *output_buffer) {
   audio_module_runner *amr = (audio_module_runner *) context;
   if (!--amr->launch_counter) {
-    if (!pthread_create(&amr->thread, NULL, run_module, amr)) {
-      pthread_setname_np(amr->thread, "AudioModule");
+    pthread_t thread;
+    if (!pthread_create(&thread, NULL, run_module, amr->launching)) {
+      pthread_setname_np(thread, "AudioModule");
+      pthread_detach(thread);
     } else {
       LOGW("Thread creation failed: %s", strerror(errno));
+      amr->launching = NULL;
+      sb_wake(&amr->launched);
     }
   }
 }
 
-static size_t get_protected_size() {
-  return BARRIER_OFFSET * MEM_PAGE_SIZE;
+// Module side. Creates the thread of the instance of the slot and waits for it to be ready for the host
+static bool start_instance(audio_module_runner *amr, int index) {
+  static const int MaxLaunchBufferFrames = 512; // Of the stream that is only opened to create the thread
+  audio_instance_runner *instance = &amr->instances[index];
+  audio_module *module = audioroute_get_audio_module(amr->shm_ptr, index);
+  instance->connection = amr;
+  instance->index = index;
+  instance->alive = 0;
+  instance->started = 1;
+  __sync_add_and_fetch(&amr->num_running, 1);
+
+  // Clear barriers, just in case.
+  sb_clobber(audioroute_get_barrier(amr->shm_ptr, module->report));
+  sb_clobber(audioroute_get_barrier(amr->shm_ptr, module->wake));
+
+  amr->launching = instance;
+  amr->launch_counter = 3;  // Make sure that this number stays current.
+  sb_clobber(&amr->launched);
+  const int launchFrames = module->buffer_frames > 0 && module->buffer_frames < MaxLaunchBufferFrames ? module->buffer_frames : MaxLaunchBufferFrames;
+  OPENSL_STREAM *os = opensl_open(module->sample_rate, 0, 2, launchFrames, launch_thread, amr);
+  bool launched = false;
+  if (os) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += STARTUP_TIMEOUT_SECONDS;
+    opensl_start(os);
+    launched = 0 == sb_wait(&amr->launched, &deadline) && NULL != amr->launching;
+    opensl_close(os);
+  }
+  const int SleepTime=1000*30;
+  const int Microseconds=1000000;
+  const int MaxWait=STARTUP_TIMEOUT_SECONDS*Microseconds/SleepTime;
+  for(int i=0; launched && i<MaxWait && !instance->alive; ++i)
+    usleep(SleepTime);
+  if(!launched) {
+    LOGI("Failed to spin up module runner for slot %d", index);
+    instance->started = 0;
+    __sync_sub_and_fetch(&amr->num_running, 1);
+  }
+  return launched;
 }
 
-static audio_module_runner *runner=NULL;
+// The threads of the instances are created one at a time
+static pthread_mutex_t launch_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+uint32_t audioroute_sync_instances(audio_module_runner *amr) {
+  if (NULL == amr || NULL == amr->shm_ptr) return 0;
+  uint32_t created = 0;
+  const int numSlots = amr->protocol_version >= 12 ? AudiorouteMaxInstances : 1; // The memory of a protocol 11 host has one
+  pthread_mutex_lock(&launch_mutex);
+  for (int i = 0; i < numSlots; ++i) {
+    audio_module *module = audioroute_get_audio_module(amr->shm_ptr, i);
+    audio_instance_runner *instance = &amr->instances[i];
+    if (__sync_or_and_fetch(&module->status, 0) != 1 || instance->started) continue;
+    if (!start_instance(amr, i) || instance->known) continue;
+    instance->known = 1;
+    created |= 1u << i;
+  }
+  pthread_mutex_unlock(&launch_mutex);
+  return created;
+}
+
 audio_module_runner *audioroute_create(int version, int token, int index) {
-  if (version != AUDIOROUTE_PROTOCOL_VERSION) {
+  if (version < AUDIOROUTE_MIN_PROTOCOL_VERSION || version > AUDIOROUTE_PROTOCOL_VERSION) {
     LOGW("Protocol version mismatch.");
     return NULL;
   }
-    audio_module_runner *amr;
-    if(NULL!=runner) amr=runner;
-    else {
-        amr = (audio_module_runner *) malloc(sizeof(audio_module_runner));
-        amr->shm_ptr=NULL;
-    }
-  if (amr) {
-    amr->shm_fd = token;
-      if(amr->shm_ptr!=NULL)
-          smi_unmap(amr->shm_ptr);
-    amr->shm_ptr = smi_map(token);
-    //smi_protect(amr->shm_ptr, get_protected_size()); // Doesn't work when converting to cpp
-    amr->index = index;
-    amr->done = 0;
-    amr->timed_out = 0;
-    amr->process = NULL;
-    amr->context = NULL;
-      amr->alive=0;
-    amr->launch_counter = 3;  // Make sure that this number stays current.
-
-    audio_module *module = audioroute_get_audio_module(amr->shm_ptr, amr->index);
-    // Clear barriers, just in case.
-    sb_clobber(audioroute_get_barrier(amr->shm_ptr, module->report));
-    sb_clobber(audioroute_get_barrier(amr->shm_ptr, module->wake));
-    //sb_clobber(audioroute_get_barrier(amr->shm_ptr, module->ready));
-
-    OPENSL_STREAM *os = opensl_open(module->sample_rate, 0, 2,
-        module->buffer_frames, launch_thread, amr);
-    sb_clobber(&amr->launched);
-    opensl_start(os);
-    sb_wait(&amr->launched, NULL);
-    opensl_close(os);
-
-      module->is_hosted=999; // Signal host that plugin has received shared memory
-
-
-      struct sigaction act;
-    act.sa_sigaction = signal_handler;
-    act.sa_flags = SA_SIGINFO;
-    sigfillset(&act.sa_mask);
-    sigaction(AM_SIG_ALRM, &act, NULL);
-
-      const int SleepTime=1000*30;
-      const int Microseconds=1000000;
-      const int MaxWait=5*Microseconds/SleepTime;
-
-      for(int i=0; i<MaxWait&&!amr->alive; ++i)
-      {
-          usleep(SleepTime);
-      }
-      if(!amr->alive)
-      {
-        LOGI("Failed to spin up module runner");
-      }
+  audio_module_runner *amr = (audio_module_runner *) calloc(1, sizeof(audio_module_runner));
+  if (NULL == amr) return NULL;
+  amr->shm_fd = token;
+  amr->protocol_version = version;
+  amr->shm_size = version >= 12 ? AUDIOROUTE_SHM_SIZE : AUDIOROUTE_LEGACY_SHM_SIZE;
+  amr->shm_ptr = smi_map(token, amr->shm_size);
+  if (NULL == amr->shm_ptr) {
+    LOGW("Unable to map the shared memory of the host.");
+    free(amr);
+    return NULL;
   }
-  return (audio_module_runner *) amr;
+  return amr;
 }
 
+// The threads of the instances leave. The connection is not freed: the module may still use its handle
 void audioroute_release(audio_module_runner *amr) {
-  audio_module *module = audioroute_get_audio_module(amr->shm_ptr, amr->index);
-
   amr->done = 1;
-  sb_wake(audioroute_get_barrier(amr->shm_ptr, module->wake));
-  /*if(!amr->exited)
-      pthread_join(amr->thread, NULL);
-
-  smi_unmap(amr->shm_ptr);
-  free(amr);*/
+  for (int i = 0; i < AudiorouteMaxInstances; ++i) {
+    if (!amr->instances[i].started) continue;
+    audio_module *module = audioroute_get_audio_module(amr->shm_ptr, i);
+    sb_wake(audioroute_get_barrier(amr->shm_ptr, module->wake));
+  }
 }
 
+// The note info is where the protocol 11 has it, at the end of the memory that its modules map
 static audioroute_note_info_slot *get_note_info_slot(void *shm_ptr, int instance_index) {
   if (NULL == shm_ptr || instance_index < 0) return NULL;
-  audioroute_note_info_slot *slots = (audioroute_note_info_slot *) ((char *) shm_ptr + smi_get_size() - AUDIOROUTE_NOTE_INFO_SIZE);
+  audioroute_note_info_slot *slots = (audioroute_note_info_slot *) ((char *) shm_ptr + AUDIOROUTE_LEGACY_SHM_SIZE - AUDIOROUTE_NOTE_INFO_SIZE);
   return slots + instance_index % AudiorouteNoteInfoSlots;
 }
 
@@ -627,7 +665,7 @@ void LaunchThread(void *(*fun_ptr)(void *))
 {
     launched=false;
     OPENSL_STREAM *os = opensl_open(48000, 0, 2,
-                                    192, launch_thread, (void *)fun_ptr);
+                                    192, launch_thread1, (void *)fun_ptr);
     opensl_start(os);
     while(!launched) usleep(1000000);
     opensl_close(os);

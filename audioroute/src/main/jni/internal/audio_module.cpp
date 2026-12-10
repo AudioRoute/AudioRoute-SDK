@@ -34,3 +34,10 @@ void audioroute_configure(void *handle, audio_module_process_t process, initiali
 {
     audioroute_configure(handle, process, initialize_processing, context, NULL);
 }
+
+void audioroute_configure_state(void *handle, audioroute_get_state_t get_state, audioroute_set_state_t set_state)
+{
+    audio_module_runner *amr = (audio_module_runner *) handle;
+    amr->get_state = get_state;
+    amr->set_state = set_state;
+}

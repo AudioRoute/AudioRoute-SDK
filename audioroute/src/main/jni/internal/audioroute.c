@@ -36,62 +36,69 @@ typedef struct {
   int buffer_frames;
   int shm_fd;
   void *shm_ptr;
-  ptrdiff_t next_buffer;
+  int module_protocol; // The protocol of the module connected to the engine, 0 until it tells
 } audioroute;
 
-static void perform_cleanup(audioroute *pb) {
-  int i, j, k;
-  for (i = 0; i < MAX_MODULES; ++i) {
-    audio_module *module = audioroute_get_audio_module(pb->shm_ptr, i);
-    if (__sync_or_and_fetch(&module->status, 0) == 2) {
-      int buffer_frames = (module->input_channels + module->output_channels) *
-        pb->buffer_frames;
-      pb->next_buffer -= buffer_frames;
-      for (j = 0; j < MAX_MODULES; ++j) {
-        audio_module *other = audioroute_get_audio_module(pb->shm_ptr, j);
-        if (other->input_buffer > module->input_buffer) {
-          other->input_buffer -= buffer_frames;
-          other->output_buffer -= buffer_frames;
-        }
-      }
-        __sync_bool_compare_and_swap(&module->status, 2, 0);
-    } else {
-    }
-  }
+static size_t page_align(size_t bytes) {
+  size_t page = MEM_PAGE_SIZE;
+  return (bytes + page - 1) / page * page;
+}
+
+// The layout of the shared memory, see audio_module_internal.h. Each slot has 4 ints of barriers: report, wake and
+// the ready lock, that takes two
+#define BARRIER_INTS_PER_SLOT 4
+#define SLOT_BUFFER_BYTES (AudiorouteSlotBufferChannels * AudiorouteMaxFramesPerBuffer * sizeof(float))
+
+static size_t get_barriers_offset() {
+  return page_align(MAX_MODULES * sizeof(audio_module));
+}
+
+static size_t get_slot_buffer_offset(int index) {
+  if (0 == index) return page_align(get_barriers_offset() + MAX_MODULES * BARRIER_INTS_PER_SLOT * sizeof(int));
+  return AUDIOROUTE_LEGACY_SHM_SIZE + (index - 1) * SLOT_BUFFER_BYTES;
+}
+
+static size_t get_slot_state_offset(int index) {
+  return AUDIOROUTE_LEGACY_SHM_SIZE + (MAX_MODULES - 1) * SLOT_BUFFER_BYTES + (size_t) index * AudiorouteMaxStateSize;
+}
+
+static int is_layout_valid() {
+  return get_slot_buffer_offset(0) + SLOT_BUFFER_BYTES <= AUDIOROUTE_LEGACY_SHM_SIZE - AUDIOROUTE_NOTE_INFO_SIZE &&
+      get_slot_state_offset(MAX_MODULES) <= AUDIOROUTE_SHM_SIZE;
 }
 
 static int is_running(audioroute *pb) {
   return 1; //opensl_is_running(pb->os);
 }
 
+// Returns the slot of the new module, i.e. of the new instance. The slots after the first are for the instances of
+// the modules that support more than one, which the protocol 11 modules can't have
 static int add_module(audioroute *pb, int input_channels, int output_channels) {
-  if (!is_running(pb)) {
-    perform_cleanup(pb);
-  }
-  if ((pb->next_buffer + (input_channels + output_channels) *
-        pb->buffer_frames) * sizeof(float) > smi_get_size() - AUDIOROUTE_NOTE_INFO_SIZE) { // The note info is at the end
+  if (input_channels > AudiorouteSlotBufferChannels || output_channels > AudiorouteSlotBufferChannels) {
     return -9;  // AudiorouteException.OUT_OF_BUFFER_SPACE
   }
   int i;
   for (i = 0; i < MAX_MODULES; ++i) {
     audio_module *module = audioroute_get_audio_module(pb->shm_ptr, i);
     if (__sync_or_and_fetch(&module->status, 0) == 0) {
-      module->active = 0;
-      module->in_use = 0;
+      if (i > 0 && pb->module_protocol != 0 && pb->module_protocol < 12) break;
+      memset(module, 0, sizeof(audio_module));
       module->sample_rate = pb->sample_rate;
-      module->buffer_frames = pb->buffer_frames;
+      module->buffer_frames = pb->buffer_frames < AudiorouteMaxFramesPerBuffer ? pb->buffer_frames : AudiorouteMaxFramesPerBuffer;
+      // The module processes in place: the input and the output share the buffer of the slot
       module->input_channels = input_channels;
-      module->input_buffer = pb->next_buffer;
-      pb->next_buffer += input_channels * pb->buffer_frames;
+      module->input_buffer = get_slot_buffer_offset(i) / sizeof(float);
       module->output_channels = output_channels;
-      module->output_buffer = pb->next_buffer;
-      pb->next_buffer += output_channels * pb->buffer_frames;
-      module->report =
-              (BARRIER_OFFSET * MEM_PAGE_SIZE) / sizeof(struct simple_lock_barrier_t) + i * 3; // simple_lock_barrier_t is bigger than simple_barrier_t, we're wasting some space
+      module->output_buffer = module->input_buffer;
+      module->state_buffer = get_slot_state_offset(i);
+      module->report = get_barriers_offset() / sizeof(int) + i * BARRIER_INTS_PER_SLOT; // In ints, as audioroute_get_barrier takes it
       sb_clobber(audioroute_get_barrier(pb->shm_ptr, module->report));
       module->wake = module->report + 1;
       sb_clobber(audioroute_get_barrier(pb->shm_ptr, module->wake));
       module->ready = module->report + 2;
+      memset(audioroute_get_lock(pb->shm_ptr, module->ready), 0, sizeof(struct simple_lock_barrier_t));
+      // The note info of the instance that had the slot before
+      memset((char *) pb->shm_ptr + AUDIOROUTE_LEGACY_SHM_SIZE - AUDIOROUTE_NOTE_INFO_SIZE + i * sizeof(audioroute_note_info_slot), 0, sizeof(audioroute_note_info_slot));
 
 #ifndef NDEBUG
         LOGD("MEMDUMP wake %lld report %lld ready %lld", (void *)audioroute_get_barrier(pb->shm_ptr, module->report)-pb->shm_ptr, (void *)audioroute_get_barrier(pb->shm_ptr, module->wake)-pb->shm_ptr, (void *)audioroute_get_lock(pb->shm_ptr, module->ready)-pb->shm_ptr);
@@ -108,7 +115,8 @@ static int add_module(audioroute *pb, int input_channels, int output_channels) {
 
 static int delete_module(audioroute *pb, int index) {
   audio_module *module = audioroute_get_audio_module(pb->shm_ptr, index);
-  __sync_bool_compare_and_swap(&module->status, 1, 2);
+  module->active = 0;
+  __sync_bool_compare_and_swap(&module->status, 1, 0);
   return 0;
 }
 
@@ -192,9 +200,6 @@ static int is_connected(audioroute *pb, int source_index, int source_port,
 
 static int connect_modules(audioroute *pb, int source_index, int source_port,
    int sink_index, int sink_port) {
-  if (!is_running(pb)) {
-    perform_cleanup(pb);
-  }
   return -7;  // AudiorouteException.TOO_MANY_CONNECTIONS
 }
 
@@ -207,12 +212,25 @@ static int disconnect_modules(audioroute *pb, int source_index, int source_port,
 
 int audioroute_kill_module_runner(void *engine, int index, int instance_index);
 
-static void release(audioroute *pb, int instance_index) {
+static int is_valid_slot(int index) {
+  return index >= 0 && index < MAX_MODULES;
+}
 
-  audioroute_kill_module_runner(pb, 0, instance_index);
+// The instance is gone: its thread in the module's app is told to leave, which tells the module, and the slot is free
+// for another instance
+static void release_module(audioroute *pb, int index) {
+  if (!is_valid_slot(index)) return;
+  audio_module *module = audioroute_get_audio_module(pb->shm_ptr, index);
+  if (__sync_or_and_fetch(&module->status, 0) != 1) return;
+  audioroute_kill_module_runner(pb, index, module->instance_index);
+  delete_module(pb, index);
+}
+
+static void release(audioroute *pb) {
   int i;
-  smi_unlock(pb->shm_ptr);
-  smi_unmap(pb->shm_ptr);
+  for (i = 0; i < MAX_MODULES; ++i) release_module(pb, i);
+  smi_unlock(pb->shm_ptr, AUDIOROUTE_SHM_SIZE);
+  smi_unmap(pb->shm_ptr, AUDIOROUTE_SHM_SIZE);
   close(pb->shm_fd);
   free(pb);
 }
@@ -238,11 +256,15 @@ static void stop_modules(audioroute *pb)
 
 static audioroute *create_instance(int sample_rate, int buffer_frames,
     int input_channels, int output_channels) {
+  if (!is_layout_valid()) {
+    LOGW("The shared memory is too small for the slots.");
+    return NULL;
+  }
   audioroute *pb = (audioroute *)malloc(sizeof(audioroute));
   if (pb) {
     pb->sample_rate = sample_rate;
     pb->buffer_frames = buffer_frames;
-    pb->next_buffer = BUFFER_OFFSET * MEM_PAGE_SIZE / sizeof(float);
+    pb->module_protocol = 0;
 
     pb->shm_fd = smi_create();
     if (pb->shm_fd < 0) {
@@ -250,14 +272,14 @@ static audioroute *create_instance(int sample_rate, int buffer_frames,
       free(pb);
       return NULL;
     }
-    pb->shm_ptr = smi_map(pb->shm_fd);
+    pb->shm_ptr = smi_map(pb->shm_fd, AUDIOROUTE_SHM_SIZE);
     if (!pb->shm_ptr) {
       LOGW("Unable to map shared memory.");
       close(pb->shm_fd);
       free(pb);
       return NULL;
     }
-    smi_lock(pb->shm_ptr);
+    smi_lock(pb->shm_ptr, AUDIOROUTE_SHM_SIZE);
 
     /*// Create OpenSL stream.
     pb->os = opensl_open(sample_rate,
@@ -279,9 +301,8 @@ static audioroute *create_instance(int sample_rate, int buffer_frames,
     //activate_module(pb, add_module(pb, output_channels, 0));
 #ifndef NDEBUG
     LOGD("MEMDUMP MEM_PAGE_SIZE %d", MEM_PAGE_SIZE);
-      LOGD("MEMDUMP BARRIER_OFFSET %d", BARRIER_OFFSET);
-      LOGD("MEMDUMP BUFFER_OFFSET %d", BUFFER_OFFSET);
-      LOGD("MEMDUMP Buffer: %lld", (void*)pb->next_buffer);
+      LOGD("MEMDUMP barriers offset %d", (int)get_barriers_offset());
+      LOGD("MEMDUMP slot 0 buffer offset %d", (int)get_slot_buffer_offset(0));
     LOGD("MEMDUMP Shared mem start %llx", pb->shm_ptr);
     audio_module *module = audioroute_get_audio_module(pb->shm_ptr, 0);
     LOGD("MEMDUMP Module mem start %llx", module);
@@ -303,29 +324,52 @@ Java_com_ntrack_audioroute_Audioroute_createInstance
 
 JNIEXPORT void JNICALL
 Java_com_ntrack_audioroute_Audioroute_releaseInstance
-(JNIEnv *env, jobject obj, jlong p, jint instance_index) {
+(JNIEnv *env, jobject obj, jlong p) {
   audioroute *pb = (audioroute *) p;
    stop_modules(pb);
-  release(pb, instance_index);
+  release(pb);
 }
 
+JNIEXPORT void JNICALL
+Java_com_ntrack_audioroute_Audioroute_releaseModule
+(JNIEnv *env, jobject obj, jlong p, jint index) {
+  release_module((audioroute *) p, index);
+}
+
+JNIEXPORT void JNICALL
+Java_com_ntrack_audioroute_Audioroute_setModuleProtocol
+(JNIEnv *env, jobject obj, jlong p, jint protocol) {
+  ((audioroute *) p)->module_protocol = protocol;
+}
+
+int audioroute_get_module_protocol(void *engine) {
+  return ((audioroute *) engine)->module_protocol;
+}
+
+// True if the thread of any of the instances is answering
 JNIEXPORT jboolean JNICALL Java_com_ntrack_audioroute_Audioroute_isModuleConnected(JNIEnv *env, jobject obj, jlong streamPtr)
 {
     audioroute *pb = (audioroute *) streamPtr;
     if(NULL==pb) return 0;
-    audio_module *module = audioroute_get_audio_module(pb->shm_ptr, 0);
-    return module->isAlive!=0;
+    int i;
+    for (i = 0; i < MAX_MODULES; ++i) {
+        audio_module *module = audioroute_get_audio_module(pb->shm_ptr, i);
+        if (__sync_or_and_fetch(&module->status, 0) == 1 && module->isAlive != 0) return 1;
+    }
+    return 0;
 }
 
-int audioroute_keepalive(void *pb);
+int audioroute_keepalive(void *pb, int index);
 
-JNIEXPORT jboolean JNICALL Java_com_ntrack_audioroute_Audioroute_isAlive (JNIEnv *env, jobject obj, jlong streamPtr)
+// Asks the thread of the instance, if it's not known to be answering: not to be called while the instance is processing
+JNIEXPORT jboolean JNICALL Java_com_ntrack_audioroute_Audioroute_isAlive (JNIEnv *env, jobject obj, jlong streamPtr, jint index)
 {
   audioroute *pb = (audioroute *) streamPtr;
-  if(NULL==pb) return 0;
-  audio_module *module=audioroute_get_audio_module(pb->shm_ptr, 0);
+  if(NULL==pb || !is_valid_slot(index)) return 0;
+  audio_module *module=audioroute_get_audio_module(pb->shm_ptr, index);
+  if (__sync_or_and_fetch(&module->status, 0) != 1) return 0;
   if(!module->isAlive) { // Timed out, check if is still responsive
-      int ret = audioroute_keepalive(pb);
+      int ret = audioroute_keepalive(pb, index);
       return 0 == ret;
   }
   return 1;
@@ -398,7 +442,9 @@ JNIEXPORT jint JNICALL
 Java_com_ntrack_audioroute_Audioroute_createModule
 (JNIEnv *env, jobject obj, jlong p, jint input_channels, jint output_channels) {
   audioroute *pb = (audioroute *) p;
-  return add_module(pb, input_channels, output_channels);
+  int index = add_module(pb, input_channels, output_channels);
+  if (index >= 0) activate_module(pb, index);
+  return index;
 }
 
 JNIEXPORT jint JNICALL

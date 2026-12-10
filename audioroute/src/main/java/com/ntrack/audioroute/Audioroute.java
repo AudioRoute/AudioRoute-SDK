@@ -28,7 +28,18 @@ class Audioroute {
   public static final String ProductName = "AudioRoute";
   private static final String TAG = ProductName;
 
-  public static native boolean isAlive(long context);
+  // Asks the instance of the slot if it's answering, unless it's known to be: not while the instance is processing
+  public static native boolean isAlive(long context, int slot);
+
+  // Reserves a slot of the engine for another instance of its module. Returns the slot, negative if there is none:
+  // the module has all the instances it can have (one, if it's a protocol 11 module)
+  public static native int createModule(long streamPtr, int inputChannels, int outputChannels);
+
+  // The instance of the slot is gone: the module is told and the slot is free for another instance
+  public static native void releaseModule(long streamPtr, int slot);
+
+  // The protocol that the module of the engine answered with
+  public static native void setModuleProtocol(long streamPtr, int protocolVersion);
 
   public static native int getEngineData(long streamPtr);
 
@@ -40,9 +51,10 @@ class Audioroute {
     return streamPtr;
   }
 
-  public static synchronized void release(long streamPtr, int instance_index) {
+  // Releases the engine and the instances that it still has
+  public static synchronized void release(long streamPtr) {
     if (streamPtr != 0) {
-      releaseInstance(streamPtr, instance_index);
+      releaseInstance(streamPtr);
       streamPtr = 0;
     }
   }
@@ -56,7 +68,7 @@ class Audioroute {
 
   private static native long createInstance(int sampleRate, int bufferSize, int inputChannels, int outputChannels);
 
-  private static native void releaseInstance(long streamPtr, int instanceId);
+  private static native void releaseInstance(long streamPtr);
 
   private static native int getProtocolVersion(long streamPtr);
   private static native int doSendSharedMemoryFileDescriptor(long streamPtr);

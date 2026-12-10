@@ -30,6 +30,13 @@
 
 #define MaxNumBuses 8
 
+// The most instances of a module that a host can create. The instance index passed to the callbacks is always
+// between 0 and AudiorouteMaxInstances-1, and it's 0 for the modules that don't support multiple instances
+#define AudiorouteMaxInstances 32
+
+// The biggest state that an instance can save in the host's project, in bytes (see audioroute_configure_state)
+#define AudiorouteMaxStateSize 65536
+
 #ifdef __cplusplus
 
 extern "C" {
@@ -147,6 +154,10 @@ struct AudiorouteTimeInfo
  * This function will be invoked on a dedicated audio thread, and so any data
  * in the context that may be modified concurrently must be protected (e.g. using atomic swaps or
  * locks) to prevent race conditions.
+ *
+ * Each instance has its own audio thread: a module that supports multiple instances is called concurrently for
+ * different values of instance_index (never for the same one), so the data of an instance must not be shared
+ * with the others. A module that doesn't support multiple instances only has instance 0 and one thread.
  */
 typedef void (*audio_module_process_t)
     (void *context, int sample_rate, int framesPerBuffer,
@@ -205,6 +216,24 @@ int audioroute_set_note_info(void *handle, int instance_index, const AudiorouteN
 void audioroute_configure_engine(void *handle, audio_module_process_t process, initialize_processing_t initialize_processing, void *context, struct audioroute_engine **p);
 void audioroute_configure(void *handle, audio_module_process_t process, initialize_processing_t initialize_processing, void *context);
 
+/*
+ * State: optional. A module that wants the host to save its settings (patch, kit etc.) in the host's project, and
+ * to get them back when the project is opened again, registers these callbacks with audioroute_configure_state.
+ * Either can be NULL: without get_state the host saves nothing, without set_state the instances start from scratch.
+ * The state is an opaque block of at most AudiorouteMaxStateSize bytes, a module with more to save can save a
+ * reference to it (e.g. the name of a preset it keeps in its own storage).
+ * Both are called on the audio thread of the instance, never while its process callback is running.
+ */
+
+// Writes the state of the instance into buffer, at most maxSize bytes. Returns the number of bytes written
+typedef int (*audioroute_get_state_t)(void *context, int instance_index, void *buffer, int maxSize);
+
+// The instance takes the state that an earlier get_state returned, possibly in another session
+typedef void (*audioroute_set_state_t)(void *context, int instance_index, const void *data, int size);
+
+// To be called after audioroute_configure, with the same handle. The context is the one passed to audioroute_configure
+void audioroute_configure_state(void *handle, audioroute_get_state_t get_state, audioroute_set_state_t set_state);
+
 #ifdef __cplusplus
 }
 
@@ -217,6 +246,15 @@ __inline void audioroute_configure_java(JNIEnv *env, jobject obj, audio_module_p
 {
     jmethodID audiorouteConfigure = env->GetMethodID(env->GetObjectClass(obj), "audiorouteConfigure", "(JJJ)V");
     env->CallVoidMethod(obj, audiorouteConfigure, (jlong)process, (jlong)initialize_processing, (jlong)context);
+}
+
+/*
+ * audioroute_configure_state_java can be called in place of audioroute_configure_state, after audioroute_configure_java
+ */
+__inline void audioroute_configure_state_java(JNIEnv *env, jobject obj, audioroute_get_state_t get_state, audioroute_set_state_t set_state)
+{
+    jmethodID audiorouteConfigureState = env->GetMethodID(env->GetObjectClass(obj), "audiorouteConfigureState", "(JJ)V");
+    env->CallVoidMethod(obj, audiorouteConfigureState, (jlong)get_state, (jlong)set_state);
 }
 
 /*

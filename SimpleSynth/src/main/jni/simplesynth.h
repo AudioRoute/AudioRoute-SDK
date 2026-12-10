@@ -186,9 +186,12 @@ public:
     }
 };
 
-const int MaxInstances = 24;
-typedef struct {
-    simplesynth_instance instance[MaxInstances];
-} simplesynth_data;
+// The host assigns the ids of the instances, which are always below AudiorouteMaxInstances. Instance 0 also plays to
+// the device when the app is not hosted
+const int MaxInstances = AudiorouteMaxInstances;
+struct simplesynth_data {
+    simplesynth_instance instances[MaxInstances];
+    simplesynth_instance &Instance(int instanceIndex) { return instances[instanceIndex < 0 || instanceIndex >= MaxInstances ? 0 : instanceIndex]; }
+};
 
 extern simplesynth_data simplesynthData;

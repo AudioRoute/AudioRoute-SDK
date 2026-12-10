@@ -139,6 +139,11 @@ public class SimpleSynthActivity extends Activity implements OnSeekBarChangeList
     }
     return 0;
   }
+  // The host gave an instance the waveform it had saved
+  void onInstanceStateRestored()
+  {
+    updateUI(true);
+  }
   void updateUI(boolean setProgress)
   {
     boolean isAudioRouteHosted=controller.isConnected();

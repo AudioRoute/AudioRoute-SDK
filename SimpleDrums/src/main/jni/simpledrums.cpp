@@ -35,10 +35,38 @@ static void ProcessFunc(void *context, int sampleRate, int framesPerBuffer, int 
     ((SimpleDrumsData *)context)->Instance(instanceIndex).Process(outputBuffer, outputChannels > 1 ? outputBuffer + framesPerBuffer : NULL, framesPerBuffer, 1, sampleRate, events, eventsNum);
 }
 
+// The state of an instance, that the host saves in its project and gives back when the project is opened again: the
+// kit. Both run on the audio thread of the instance, never while it's processing
+struct SimpleDrumsState {
+    int32_t version;
+    int32_t kit;
+};
+const int32_t StateVersion = 1;
+
+static int GetStateFunc(void *context, int instanceIndex, void *buffer, int maxSize)
+{
+    if (maxSize < (int)sizeof(SimpleDrumsState)) return 0;
+    const SimpleDrumsState state = { StateVersion, ((SimpleDrumsData *)context)->Instance(instanceIndex).kit.load() };
+    memcpy(buffer, &state, sizeof(state));
+    return sizeof(state);
+}
+
+// The note info depends on the kit: it's published again when the module is told that the state was restored, see
+// SimpleDrumsModule.onInstanceStateRestored
+static void SetStateFunc(void *context, int instanceIndex, const void *data, int size)
+{
+    SimpleDrumsState state;
+    if (size < (int)sizeof(state)) return;
+    memcpy(&state, data, sizeof(state));
+    if (state.version != StateVersion || state.kit < 0) return;
+    ((SimpleDrumsData *)context)->Instance(instanceIndex).kit.store(state.kit % NumKits);
+}
+
 SIMPLEDRUMS_NATIVE jlong JNICALL
 Java_com_ntrack_audioroute_simpledrums_SimpleDrumsModule_configureNativeComponents(JNIEnv *env, jobject obj)
 {
     audioroute_configure_java(env, obj, ProcessFunc, InitFunc, &simpleDrumsData);
+    audioroute_configure_state_java(env, obj, GetStateFunc, SetStateFunc);
     return (jlong)&simpleDrumsData;
 }
 

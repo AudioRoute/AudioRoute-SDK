@@ -78,17 +78,27 @@ public class AudioRouteHostController {
     boolean isExistingApp=false;
     long audioRouteNativeRef=0;
 
-    class AudiorouteEngineInfo
+    // A module that the host has instances of: they all share one engine, where each has its slot
+    class HostedModule
     {
-        public Long instanceRef;
+        public long engineRef;
         public int engineData;
-        public AudiorouteEngineInfo(Long l, int e)
+        public int instanceCount=1;
+        public int protocolVersion=0; // The one the module answered with, 0 until it does
+        public int pendingSlot=-1; // Of the instance that the module was asked for and didn't answer about yet
+        public HostedModule(long engineRef, int engineData)
         {
-            instanceRef=l;
-            engineData=e;
+            this.engineRef=engineRef;
+            this.engineData=engineData;
+        }
+        // A protocol 12 module processes each instance in the slot of the same number. A protocol 11 one has a single
+        // instance, in slot 0, and chooses its id
+        public int getSlot(int instanceId)
+        {
+            return protocolVersion>=12 ? instanceId : 0;
         }
     }
-    Map<String, Pair<AudiorouteEngineInfo, Integer>> audiorouteHostInstances = new HashMap<String, Pair<AudiorouteEngineInfo, Integer> >();
+    Map<String, HostedModule> audiorouteHostInstances = new HashMap<String, HostedModule>();
 
     boolean showForegroundServiceNotification=true;
 
@@ -97,13 +107,16 @@ public class AudioRouteHostController {
     }
     public void releaseModuleInstance(ModuleRuntimeInfo minfo)
     {
-        Pair<AudiorouteEngineInfo, Integer> pair=audiorouteHostInstances.get(minfo.packagename);
-        if(null==pair) return;
-        if(pair.second<=1) {
-            Audioroute.release(minfo.engineref, minfo.instanceId);
+        HostedModule hosted=audiorouteHostInstances.get(minfo.packagename);
+        if(null==hosted||hosted.engineRef!=minfo.engineref) return; // Of an engine that was released already
+        // An instance that the module never answered about (no id) only has the slot that was reserved for it
+        int slot=-1==minfo.instanceId ? hosted.pendingSlot : hosted.getSlot(minfo.instanceId);
+        if(slot==hosted.pendingSlot) hosted.pendingSlot=-1;
+        if(--hosted.instanceCount<=0) {
+            Audioroute.release(hosted.engineRef);
             audiorouteHostInstances.remove(minfo.packagename);
         }
-        else audiorouteHostInstances.put(minfo.packagename, new Pair<AudiorouteEngineInfo, Integer>(pair.first, pair.second-1));
+        else if(-1!=slot) Audioroute.releaseModule(hosted.engineRef, slot);
         if(audiorouteHostInstances.isEmpty())
         {
             if(showForegroundServiceNotification) AudioModuleForegroundService.stopService(activity);
@@ -119,6 +132,7 @@ public class AudioRouteHostController {
         public int instanceId;
         public String packagename;
         public long engineref;
+        public int protocolVersion; // The one agreed on with the module. Before 12: one instance only, and no state
     }
     public interface OnModuleCreatedListener
     {
@@ -133,17 +147,30 @@ public class AudioRouteHostController {
             int instanceId=intent.getIntExtra(AudiorouteActivityController.IntentAudiorouteInstanceIndex, -1);
             String packagename=intent.getStringExtra(AudiorouteActivityController.IntentReturningFromApp);
             int protocolVersion=intent.getIntExtra(AudiorouteActivityController.IntentProtocolVersion, 0);
-            if(protocolVersion!=AudioModule.getProtocolVersion())
+            if(protocolVersion<AudioModule.getMinProtocolVersion()||protocolVersion>AudioModule.getProtocolVersion())
             {
                 AudiorouteActivityController.showMismatchProtocol(activity);
                 return;
             }
             int moduleCreated=intent.getIntExtra(AudiorouteActivityController.IntentAudiorouteModuleCreated, 0);
             if(moduleCreated!=0&&onModuleCreatedListener!=null) {
+                HostedModule hosted=audiorouteHostInstances.get(packagename);
+                if(null!=hosted) {
+                    hosted.protocolVersion=protocolVersion;
+                    Audioroute.setModuleProtocol(hosted.engineRef, protocolVersion);
+                    // The new instance of a protocol 12 module is the slot reserved for it
+                    if(protocolVersion>=12&&-1!=hosted.pendingSlot) instanceId=hosted.pendingSlot;
+                    moduleindex=hosted.getSlot(instanceId);
+                    hosted.pendingSlot=-1;
+                    // Asks the thread of the new instance, which is not processing yet. Once it has answered the module
+                    // is known to be connected: an instance requested right away doesn't make it connect again
+                    Audioroute.isAlive(hosted.engineRef, moduleindex);
+                }
                 ModuleRuntimeInfo m=new ModuleRuntimeInfo();
                 m.moduleindex=moduleindex;
                 m.instanceId=instanceId;
                 m.packagename=packagename;
+                m.protocolVersion=protocolVersion;
                 m.engineref=getNativeEngineReference();
                 onModuleCreatedListener.onModuleCreated(m);
             }
@@ -154,44 +181,57 @@ public class AudioRouteHostController {
     {
         myModuleIcon=bitmap;
     }
-    public void resuscitateApp(Activity myActivity, OnModuleCreatedListener listener, ModuleRuntimeInfo minfo)
+    // Both return false if the module was not asked for the instance, so the listener will not be called: the module
+    // has all the instances it can have (one, for the modules of protocol 11), or the engine could not be created
+    public boolean resuscitateApp(Activity myActivity, OnModuleCreatedListener listener, ModuleRuntimeInfo minfo)
     {
         //audiorouteHostInstances.remove(moduleName);
-        instantiateAudiorouteModuleInternal(myActivity, minfo.packagename, myModuleIcon, listener, minfo.instanceId, minfo.engineref);
+        return instantiateAudiorouteModuleInternal(myActivity, minfo.packagename, myModuleIcon, listener, minfo.instanceId, minfo.engineref);
     }
-    public void instantiateAudiorouteModule(Activity myActivity, String packageName, OnModuleCreatedListener listener) {
-        instantiateAudiorouteModuleInternal(myActivity, packageName, myModuleIcon, listener, -1, 0);
+    public boolean instantiateAudiorouteModule(Activity myActivity, String packageName, OnModuleCreatedListener listener) {
+        return instantiateAudiorouteModuleInternal(myActivity, packageName, myModuleIcon, listener, -1, 0);
     }
     boolean isModuleConnected(long engineRef)
     {
         return Audioroute.isModuleConnected(engineRef);
     }
-    void instantiateAudiorouteModuleInternal(Activity myActivity, String packageName, Bitmap myModuleIcon, OnModuleCreatedListener listener, final int instanceIdWhenResuscitating, long engineRefResuscitating) {
+    boolean instantiateAudiorouteModuleInternal(Activity myActivity, String packageName, Bitmap myModuleIcon, OnModuleCreatedListener listener, final int instanceIdWhenResuscitating, long engineRefResuscitating) {
+        HostedModule hosted=audiorouteHostInstances.get(packageName);
+        final int slot; // Of the instance in the engine's shared memory
+        if(instanceIdWhenResuscitating!=-1) {
+            if(null==hosted||hosted.engineRef!=engineRefResuscitating) return false; // Its engine was released
+            slot=hosted.getSlot(instanceIdWhenResuscitating);
+            isExistingApp=isModuleConnected(hosted.engineRef);
+            if(!isExistingApp) {
+                isExistingApp=Audioroute.isAlive(hosted.engineRef, slot); // Also tries to send the keepalive
+            }
+        } else if(null!=hosted)
+        {
+            // A module takes more than one instance only if it says so. Before the first scan nothing is known about it
+            ModuleInfo info=installedModules.get(packageName);
+            if(null!=info&&!info.supportsMultiInstance) return false;
+            slot=Audioroute.createModule(hosted.engineRef, 0, 2);
+            if(slot<0) return false;
+            hosted.instanceCount++;
+            hosted.pendingSlot=slot;
+            isExistingApp=isModuleConnected(hosted.engineRef);
+        }
+        else {
+            long engineRef = Audioroute.getAudiorouteInstance(myActivity, 2, 2);
+            if(0==engineRef) return false;
+            hosted=new HostedModule(engineRef, Audioroute.getEngineData(engineRef));
+            audiorouteHostInstances.put(packageName, hosted);
+            slot=0; // The engine is created with its first slot
+            hosted.pendingSlot=slot;
+            isExistingApp=false;
+        }
         activity = myActivity;
         this.onModuleCreatedListener=listener;
         this.moduleName = packageName;
-
-        if(instanceIdWhenResuscitating!=-1) {
-            audioRouteNativeRef=engineRefResuscitating;
-            isExistingApp=isModuleConnected(audioRouteNativeRef);
-            if(!isExistingApp) {
-                isExistingApp=Audioroute.isAlive(audioRouteNativeRef); // Also tries to send the keepalive
-            }
-        } else if(audiorouteHostInstances.containsKey(moduleName))
-        {
-            Pair<AudiorouteEngineInfo, Integer> pair=audiorouteHostInstances.get(moduleName);
-            audioRouteNativeRef=pair.first.instanceRef;
-            audiorouteHostInstances.put(moduleName, new Pair<AudiorouteEngineInfo, Integer>(pair.first, pair.second+1));
-            isExistingApp=Audioroute.isAlive(audioRouteNativeRef);
-        }
-        else {
-            audioRouteNativeRef = Audioroute.getAudiorouteInstance(myActivity, 2, 2);
-            audiorouteHostInstances.put(moduleName, new Pair<AudiorouteEngineInfo, Integer>(new AudiorouteEngineInfo(audioRouteNativeRef, Audioroute.getEngineData(audioRouteNativeRef)), 1));
-            isExistingApp=false;
-        }
+        audioRouteNativeRef=hosted.engineRef;
 
         if (!showForegroundServiceNotification) {
-            launchApp(!isExistingApp, instanceIdWhenResuscitating); // The host keeps itself alive with its own service
+            launchApp(!isExistingApp, instanceIdWhenResuscitating, slot); // The host keeps itself alive with its own service
         } else if (null != AudioModuleForegroundService.instance) {
             AudioModuleForegroundService.instance.addListener(new AudioModuleForegroundService.OnServiceStartedListener() {
                 @Override
@@ -204,12 +244,12 @@ public class AudioRouteHostController {
                     disconnect();
                 }
             });
-            launchApp(!isExistingApp, instanceIdWhenResuscitating);
+            launchApp(!isExistingApp, instanceIdWhenResuscitating, slot);
         } else {
             AudioModuleForegroundService.startService(activity, new AudioModuleForegroundService.OnServiceStartedListener() {
                 @Override
                 public void serviceStarted() {
-                    launchApp(!isExistingApp, instanceIdWhenResuscitating);
+                    launchApp(!isExistingApp, instanceIdWhenResuscitating, slot);
                 }
 
                 @Override
@@ -218,11 +258,11 @@ public class AudioRouteHostController {
                 }
             }, myModuleIcon);
         }
-
+        return true;
     }
     Activity activity;
 
-    void launchApp(boolean isFirstInstance, int instanceIdWhenResuscitating)
+    void launchApp(boolean isFirstInstance, int instanceIdWhenResuscitating, int slot)
     {
         Intent launchIntent = activity.getPackageManager().getLaunchIntentForPackage(moduleName);
         if (launchIntent != null) {
@@ -230,11 +270,15 @@ public class AudioRouteHostController {
             launchIntent.putExtra(AudiorouteActivityController.IntentRequestingNewInstance, true);
             launchIntent.putExtra(AudiorouteActivityController.IntentAudiorouteConnection, true);
             launchIntent.putExtra(AudiorouteActivityController.IntentIsFirstInstance, isFirstInstance);
-            launchIntent.putExtra(AudiorouteActivityController.IntentProtocolVersion, AudioModule.getProtocolVersion());
+            // The modules built for the earliest protocol only connect to a host that sends them that one. The ones
+            // built for a later one look at the latest that the host speaks
+            launchIntent.putExtra(AudiorouteActivityController.IntentProtocolVersion, AudioModule.getMinProtocolVersion());
+            launchIntent.putExtra(AudiorouteActivityController.IntentProtocolVersionMax, AudioModule.getProtocolVersion());
+            launchIntent.putExtra(AudiorouteActivityController.IntentInstanceSlot, slot);
 
-            final Pair<AudiorouteEngineInfo, Integer> pair=audiorouteHostInstances.get(moduleName);
+            final HostedModule hosted=audiorouteHostInstances.get(moduleName);
 
-            if(null!=pair) {
+            if(null!=hosted) {
                 //try {
                     /*ParcelFileDescriptor fd = ParcelFileDescriptor.fromFd(pair.first.engineData);
                     Bundle bundle = launchIntent.getExtras();
@@ -254,7 +298,7 @@ public class AudioRouteHostController {
                             switch (msg.what) {
                                 case 1:
                                     try  {
-                                        ParcelFileDescriptor fd = ParcelFileDescriptor.fromFd(pair.first.engineData);
+                                        ParcelFileDescriptor fd = ParcelFileDescriptor.fromFd(hosted.engineData);
                                         Message reply = Message.obtain(this, msg.what, 0, 0);
                                         Bundle b = new Bundle(1);
                                         b.putParcelable("fd", fd);
@@ -471,6 +515,7 @@ public class AudioRouteHostController {
     }
     // Published modules not installed, or installed in a version too old to support AudioRoute, as of the last scan
     private volatile List<ModuleInfo> notInstalledModules=new ArrayList<>();
+    private volatile Map<String, ModuleInfo> installedModules=new HashMap<>(); // By package, as of the last scan
     public List<ModuleInfo> getNotInstalledModules()
     {
         return notInstalledModules;
@@ -542,6 +587,7 @@ public class AudioRouteHostController {
         for(ModuleInfo m : published.values())
             if(!modules.containsKey(m.packagename)) notInstalled.add(m);
         notInstalledModules=notInstalled;
+        installedModules=modules;
         final HashMap<String, ModuleInfo> modulesResult=modules;
         new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override

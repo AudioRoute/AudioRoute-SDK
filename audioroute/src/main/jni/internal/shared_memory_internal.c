@@ -38,7 +38,8 @@
   __android_log_print(ANDROID_LOG_ERROR, "shared_memory_internal", __VA_ARGS__)
 
 #define ASHMEM_MODULE "/dev/ashmem"
-#define SHARED_MEM_SIZE 262144*4
+#include "audio_module_internal.h"
+#define SHARED_MEM_SIZE AUDIOROUTE_SHM_SIZE
 #define SOCK_NAME "audioroute_shm_socket"
 
 #include <sys/system_properties.h>
@@ -87,16 +88,17 @@ int smi_create() {
   return fd;
 }
 
-void *smi_map(int fd) {
-  return mmap(NULL, SHARED_MEM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+void *smi_map(int fd, size_t size) {
+  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  return MAP_FAILED == p ? NULL : p;
 }
 
-int smi_unmap(void *p) {
-  return munmap(p, SHARED_MEM_SIZE);
+int smi_unmap(void *p, size_t size) {
+  return munmap(p, size);
 }
 
-int smi_lock(void *p) {
-  int result = mlock(p, SHARED_MEM_SIZE);
+int smi_lock(void *p, size_t size) {
+  int result = mlock(p, size);
   if (result) {
     LOGW("Failed to lock shared memory: %s", strerror(errno));
   } else {
@@ -105,8 +107,8 @@ int smi_lock(void *p) {
   return result;
 }
 
-int smi_unlock(void *p) {
-  return munlock(p, SHARED_MEM_SIZE);
+int smi_unlock(void *p, size_t size) {
+  return munlock(p, size);
 }
 
 int smi_protect(void *p, size_t n) {
@@ -218,8 +220,4 @@ int smi_send(int fd) {
 
 int smi_receive() {
   return smi_transmit(-1);
-}
-
-long smi_get_size() {
-  return SHARED_MEM_SIZE;
 }

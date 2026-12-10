@@ -55,7 +55,7 @@ public:
         {
             GetMusicEventFromRawMIDI(notebuffer[i], &events[i]);
         }
-        simplesynthData.instance[0].process(buf, numChannels>1 ? (buf+1) : NULL, numFrames, numChannels, sampleRate, events, numEvents);
+        simplesynthData.Instance(0).process(buf, numChannels>1 ? (buf+1) : NULL, numFrames, numChannels, sampleRate, events, numEvents);
         return oboe::DataCallbackResult::Continue;
     }
 };
@@ -108,12 +108,12 @@ Java_com_ntrack_audioroute_simplesynth_SimpleSynthActivity_stopAudio
 SIMPLESINTH_NATIVE void JNICALL
 Java_com_ntrack_audioroute_simplesynth_SimpleSynthActivity_setWaveform
         (JNIEnv *env, jobject obj, jint instanceId, jint mode) {
-    simplesynthData.instance[instanceId].waveform=mode;
+    simplesynthData.Instance(instanceId).waveform=mode;
 }
 
 SIMPLESINTH_NATIVE jint JNICALL
 Java_com_ntrack_audioroute_simplesynth_SimpleSynthActivity_getWaveform
         (JNIEnv *env, jobject obj, jint instanceId) {
 
-    return simplesynthData.instance[instanceId].waveform;
+    return simplesynthData.Instance(instanceId).waveform;
 }

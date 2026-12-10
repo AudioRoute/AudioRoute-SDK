@@ -31,7 +31,7 @@ simplesynth_data simplesynthData;
 static void init_func(void *context, int sample_rate, int framesPerBuffer, int instance_index, int connectedInputBuses[MaxNumBuses], int connectedOutputBuses[MaxNumBuses])
 {
     LOGI("simplesynth initializing processing instance %d: channels: %d framesperbuffer: %d sampling freq: %d", instance_index, connectedOutputBuses[0], framesPerBuffer, sample_rate);
-    simplesynth_instance &data = ((simplesynth_data *) context)->instance[instance_index];
+    simplesynth_instance &data = ((simplesynth_data *) context)->Instance(instance_index);
     if(data.samplerate!=sample_rate)
     {
         data.samplerate=sample_rate;
@@ -43,15 +43,41 @@ static void init_func(void *context, int sample_rate, int framesPerBuffer, int i
 static void process_func(void *context, int sample_rate, int framesPerBuffer,
     int input_channels, const float *input_buffer,
     int output_channels, float *output_buffer, MusicEvent *events, int eventsNum, int instance_index, AudiorouteTimeInfo *timeInfo) {
-    simplesynth_instance &data = ((simplesynth_data *) context)->instance[instance_index];
+    simplesynth_instance &data = ((simplesynth_data *) context)->Instance(instance_index);
     while(pause_processing) sleep(7);
     data.process(output_buffer, output_channels>1? (output_buffer+framesPerBuffer) : NULL, framesPerBuffer, 1, sample_rate, events, eventsNum);
+}
+
+// The state of an instance, that the host saves in its project and gives back when the project is opened again: the
+// waveform. Optional, as the callbacks are: a module that doesn't register them starts from scratch every time
+struct simplesynth_state {
+    int32_t version;
+    int32_t waveform;
+};
+const int32_t StateVersion = 1;
+
+static int get_state_func(void *context, int instance_index, void *buffer, int maxSize)
+{
+    if(maxSize<(int)sizeof(simplesynth_state)) return 0;
+    simplesynth_state state = { StateVersion, ((simplesynth_data *) context)->Instance(instance_index).waveform };
+    memcpy(buffer, &state, sizeof(state));
+    return sizeof(state);
+}
+
+static void set_state_func(void *context, int instance_index, const void *data, int size)
+{
+    simplesynth_state state;
+    if(size<(int)sizeof(state)) return;
+    memcpy(&state, data, sizeof(state));
+    if(state.version!=StateVersion) return;
+    ((simplesynth_data *) context)->Instance(instance_index).waveform=state.waveform;
 }
 
 SIMPLESINTH_NATIVE jlong JNICALL
 Java_com_ntrack_audioroute_simplesynth_SimpleSynthModule_configureNativeComponents
 (JNIEnv *env, jobject obj, jlong handle, jint channels) {
       audioroute_configure_java(env, obj, process_func, init_func, &simplesynthData);
+      audioroute_configure_state_java(env, obj, get_state_func, set_state_func);
   return (jlong) &simplesynthData;
 }
 
@@ -60,7 +86,7 @@ Java_com_ntrack_audioroute_simplesynth_SimpleSynthModule_configureNativeInstance
         (JNIEnv *env, jobject obj, jlong handle, jlong ptr, jint newInstance) {
 
     simplesynth_data *data = (simplesynth_data *)ptr;
-    data->instance[newInstance].initialize();
+    data->Instance(newInstance).initialize();
 
     // Tell the host which notes play: it can show the others as not available
     static AudiorouteNoteInfo noteInfo;
@@ -82,8 +108,8 @@ Java_com_ntrack_audioroute_simplesynth_SimpleSynthModule_setParameter
 (JNIEnv *env, jobject obj, jlong p, jlong instanceIndex, jint param, jdouble val) {
 simplesynth_data *data = (simplesynth_data *) p;
     if(param==0) {
-        __sync_bool_compare_and_swap(&data->instance[instanceIndex].waveform,
-                                     data->instance[instanceIndex].waveform, (int) (RANGE * val));
+        __sync_bool_compare_and_swap(&data->Instance(instanceIndex).waveform,
+                                     data->Instance(instanceIndex).waveform, (int) (RANGE * val));
     }
     else {
         __sync_bool_compare_and_swap(&pause_processing,
@@ -96,5 +122,5 @@ SIMPLESINTH_NATIVE jdouble JNICALL
 Java_com_ntrack_audioroute_simplesynth_SimpleSynthModule_getParameter
         (JNIEnv *env, jobject obj, jlong p, jint param, jlong instanceIndex) {
     simplesynth_data *data = (simplesynth_data *) p;
-    return data->instance[instanceIndex].waveform/RANGE;
+    return data->Instance(instanceIndex).waveform/RANGE;
 }

@@ -196,12 +196,13 @@ struct SimpleDrumsInstance {
     }
 };
 
-const int MaxInstances = 24;
-const int StandaloneInstance = 0; // Plays to the device when the app is not hosted. The host's instances start from 1
+// The host assigns the ids of the instances, which are always below AudiorouteMaxInstances
+const int MaxInstances = AudiorouteMaxInstances;
+const int StandaloneInstance = 0; // Plays to the device when the app is not hosted
 
 struct SimpleDrumsData {
     SimpleDrumsInstance instances[MaxInstances];
-    SimpleDrumsInstance &Instance(int instanceIndex) { return instances[(instanceIndex < 0 ? 0 : instanceIndex) % MaxInstances]; }
+    SimpleDrumsInstance &Instance(int instanceIndex) { return instances[instanceIndex < 0 || instanceIndex >= MaxInstances ? 0 : instanceIndex]; }
 };
 
 extern SimpleDrumsData simpleDrumsData;
