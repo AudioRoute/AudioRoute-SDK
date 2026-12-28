@@ -40,7 +40,7 @@ class UrlTask extends AsyncTask<String, String, String> {
     final String TAG = "audioroute-urltask";
 
     public enum UrlError { MalformedUrl, IOError };
-    public interface UrlTaskListener
+    public interface UrlTaskListener // Called on the task's thread
     {
         void onResponse(String response);
         void onError(UrlError resultCode);
@@ -114,7 +114,7 @@ class UrlTask extends AsyncTask<String, String, String> {
                 //Log.d("Response: ", "> " + line);   //here u ll get whole response...... :-)
             }
 
-            return buffer.toString();
+            if(listener!=null) listener.onResponse(buffer.toString());
         } catch (MalformedURLException e) {
             Log.d(TAG, "Malformed URL: "+e.getStackTrace());
             if(listener!=null) listener.onError(UrlError.MalformedUrl);
@@ -134,12 +134,5 @@ class UrlTask extends AsyncTask<String, String, String> {
             }
         }
         return null;
-    }
-
-    @Override
-    protected void onPostExecute(String result) {
-        super.onPostExecute(result);
-
-        if(listener!=null) listener.onResponse(result);
     }
 }

@@ -494,11 +494,6 @@ public class AudioRouteHostController {
                     }
                     @Override
                     public void onResponse(String response) {
-                        if (null == response) {
-                            Log.d(TAG, "Got a null response");
-                            scanCachedJson();
-                            return;
-                        }
                         if (scanJson(response, context, listener)) {
                             saveJson(context, response);
                         } else scanCachedJson();
